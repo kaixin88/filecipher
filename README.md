@@ -89,7 +89,7 @@ FileCipherGo/
 ├── gui.go                   # (Windows) windigo 主窗口 + GDI+ 自绘现代界面
 ├── gui_mac.go               # (macOS)  Fyne v2 自定义主题现代界面
 ├── main.go                  # 入口 (无参 → GUI; encrypt/decrypt → CLI; -i 交互)
-├── icon.ico / rsrc.syso     # Windows 应用图标资源 (rsrc 生成, 链接进 exe)
+├── icon.ico / rsrc_windows_amd64.syso  # Windows 应用图标资源 (仅 Windows 链接, macOS 自动忽略)
 ├── icon.png                 # 应用图标 (macOS 嵌入 + CI 生成 .icns)
 ├── 使用教程.md              # 简明使用教程
 ├── .github/workflows/build-mac.yml  # macOS 云端构建 (universal + icns + .app)
@@ -113,7 +113,7 @@ go build -ldflags "-s -w -H windowsgui" -o dist/FileCipher.exe .
 go build -ldflags "-s -w" -o FileCipher-cli.exe .
 
 # 重新生成图标资源 (可选)
-go run github.com/akavel/rsrc@v0.10.2 -ico icon.ico -o rsrc.syso
+go run github.com/akavel/rsrc@v0.10.2 -ico icon.ico -o rsrc_windows_amd64.syso
 ```
 
 > 调试高 DPI：设置环境变量 `FILECIPHER_UI_SCALE=1.25` 可按 125% 缩放启动界面。
