@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,10 +41,10 @@ const (
 // AppName 应用显示名称
 const AppName = "蓝天文件加密解密"
 
-const VERSION_INFO = AppName + " v2.5 (Go / AES-256-GCM / scrypt)"
+const VERSION_INFO = AppName + " v2.6 (Go / AES-256-GCM / scrypt)"
 
 // UIVersion 界面展示用版本号
-const UIVersion = "v2.5"
+const UIVersion = "v2.6"
 
 // 界面状态类别 (Windows / macOS 共用)
 const (
@@ -719,6 +720,57 @@ func fileBadge(name string, isDir bool) fileBadgeInfo {
 	return badgeFor(name)
 }
 
+// parsePathText 解析剪贴板里的路径文本 (复制文件夹地址 / 地址栏 / 属性里复制的路径),
+// 按行拆分, 去掉首尾空白与引号, 兼容 file:// URL, 只返回磁盘上真实存在的路径。
+func parsePathText(text string) []string {
+	var out []string
+	lines := strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' })
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		s = strings.Trim(s, "\"'")
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		low := strings.ToLower(s)
+		if strings.HasPrefix(low, "file:") {
+			rest := s[len("file:"):]
+			rest = strings.TrimPrefix(rest, "//")
+			if strings.HasPrefix(strings.ToLower(rest), "localhost/") {
+				rest = rest[len("localhost"):]
+			}
+			if u, err := url.PathUnescape(rest); err == nil {
+				rest = u
+			}
+			if len(rest) >= 3 && rest[0] == '/' && rest[2] == ':' {
+				rest = rest[1:] // /C:/xxx -> C:/xxx
+			}
+			if os.PathSeparator == '\\' {
+				rest = strings.ReplaceAll(rest, "/", "\\")
+			}
+			s = rest
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, err := os.Stat(s); err != nil {
+			continue
+		}
+		dup := false
+		for _, e := range out {
+			if e == s {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // humanSize 把字节数格式化为易读大小
 func humanSize(n int64) string {
 	if n < 1024 {
@@ -745,7 +797,7 @@ type helpStep struct {
 }
 
 var HelpSteps = []helpStep{
-	{"添加文件 / 文件夹", "把文件或文件夹拖进窗口，或点「选择文件」「选择文件夹」；Windows 上还支持 Ctrl+V 粘贴。"},
+	{"添加文件 / 文件夹", "把文件或文件夹拖进窗口，或点「选择文件」「选择文件夹」；也可以复制文件 / 文件夹地址后在窗口里粘贴（Windows 按 Ctrl+V，Mac 点「粘贴地址」）。"},
 	{"输入密码", "默认 123，建议改成自己的密码。加密需要两次输入一致；点密码框右侧的眼睛图标可查看密码。"},
 	{"选择输出位置", "默认保存在源文件旁边：加密生成「原名.fcp」，解密还原原文件或文件夹；也可以指定其他目录。"},
 	{"点击按钮", "「智能处理」自动识别：.fcp 文件解密，其他文件和文件夹加密；也可用「仅加密」「仅解密」。"},

@@ -2,7 +2,7 @@
 
 package main
 
-// gui.go — 蓝天文件加密解密 Windows 图形界面 (v2.5 现代自绘 UI)
+// gui.go — 蓝天文件加密解密 Windows 图形界面 (v2.6 现代自绘 UI)
 //
 // 架构:
 //   - windigo 主窗口 (纯 Go Win32 绑定, 无 CGO, 启动毫秒级)
@@ -10,6 +10,7 @@ package main
 //   - 密码/输出目录输入框使用原生 EDIT 子窗口 (保留输入法/选中/密码圆点)
 //   - 后台 goroutine 执行加解密, 主线程 100ms timer 轮询进度刷新
 //   - v2.5: 支持文件夹(打包后按 .fcp 加密); 支持资源管理器右键菜单调用与单实例转发
+//   - v2.6: 粘贴支持剪贴板里的文件夹/文件地址文本 (复制地址后 Ctrl+V)
 
 import (
 	"encoding/binary"
@@ -518,21 +519,21 @@ var editSubclassProc = syscall.NewCallback(func(hwnd, msg, wp, lp, idSubclass, r
 			case 0x09: // Tab -> 下一个输入框
 				gApp.focusNextEdit(win.HWND(hwnd))
 				return 0
-			case 0x56: // 'V': 剪贴板里是文件时, 在输入框里 Ctrl+V 也粘贴文件
-				if ctrlDown() && len(readClipboardFiles()) > 0 {
+			case 0x56: // 'V': 剪贴板里是文件/文件夹, 或复制的是文件/文件夹地址时, 在输入框里 Ctrl+V 也粘贴进列表
+				if ctrlDown() && !gApp.isOutEdit(win.HWND(hwnd)) && len(readClipboardPaths()) > 0 {
 					gApp.onPaste()
 					return 0 // 消费按键, 不让输入框粘贴文本
 				}
-				// 剪贴板不是文件: 放行, 输入框照常粘贴文本
+				// 剪贴板不是文件/路径 (或在输出目录输入框里): 放行, 输入框照常粘贴文本
 			}
 		}
 	case 0x0102: // WM_CHAR: TranslateMessage 会把 Ctrl+V 额外转成 WM_CHAR 0x16 (SYN),
 		// EDIT 收到 0x16 会再次触发 WM_PASTE → 导致文件被粘贴两次; 已在 WM_KEYDOWN 处理过, 这里吞掉
-		if wp == 0x16 && gApp != nil && len(readClipboardFiles()) > 0 {
+		if wp == 0x16 && gApp != nil && !gApp.isOutEdit(win.HWND(hwnd)) && len(readClipboardPaths()) > 0 {
 			return 0
 		}
-	case 0x0302: // WM_PASTE (输入框右键菜单"粘贴"): 剪贴板是文件时同样粘贴文件
-		if gApp != nil && len(readClipboardFiles()) > 0 {
+	case 0x0302: // WM_PASTE (输入框右键菜单"粘贴"): 剪贴板是文件/文件夹地址时同样粘贴进列表
+		if gApp != nil && !gApp.isOutEdit(win.HWND(hwnd)) && len(readClipboardPaths()) > 0 {
 			gApp.onPaste()
 			return 0
 		}
@@ -1026,7 +1027,7 @@ func (a *app) paintFilesCard(cv *canvas) {
 		cv.circle(cx, 170, 34, colPrimarySoft)
 		cv.text(icUpload, cx-20, 150, 40, 40, fontIcon, 25, false, colPrimary, 1)
 		cv.text("拖入文件或文件夹，或点击选择", 160, 218, 600, 28, fontUI, 16, true, colText, 1)
-		cv.text("支持一次拖入多个文件 / 文件夹 · 也可 Ctrl+V 粘贴资源管理器里复制的文件", 110, 250, 700, 20, fontUI, 12, false, colText2, 1)
+		cv.text("支持拖入多个文件 / 文件夹 · 也可复制文件或文件夹地址后 Ctrl+V 粘贴", 110, 250, 700, 20, fontUI, 12, false, colText2, 1)
 		a.paintPrimary(cv, a.rPick, "选择文件", icFolderOpen, idPick, true)
 		a.paintSecondary(cv, a.rPickDir, "选择文件夹", icFolder, idPickDir, true)
 		a.paintSecondary(cv, a.rPasteEmpty, "粘贴剪贴板", icPaste, idPasteEmpty, true)
@@ -1498,12 +1499,17 @@ func (a *app) onPaste() {
 	if a.busy {
 		return
 	}
-	files := readClipboardFiles()
-	if len(files) == 0 {
-		a.showToast(toastWarn, "剪贴板里没有复制的文件，请先在资源管理器 Ctrl+C 复制文件")
+	paths := readClipboardPaths()
+	if len(paths) == 0 {
+		a.showToast(toastWarn, "剪贴板里没有可用的文件或文件夹：请先复制文件，或复制文件夹地址后再粘贴")
 		return
 	}
-	a.ingest(files, "粘贴")
+	a.ingest(paths, "粘贴")
+}
+
+// isOutEdit 判断是否是「输出目录」输入框 (该输入框要能正常粘贴路径文本)
+func (a *app) isOutEdit(h win.HWND) bool {
+	return a.edOut != 0 && h == a.edOut
 }
 
 func (a *app) ingest(paths []string, verb string) {
@@ -1914,7 +1920,7 @@ func dragAcceptFiles(hwnd win.HWND, accept bool) {
 	_, _, _ = proc.Call(uintptr(hwnd), b)
 }
 
-// 读取剪贴板中资源管理器复制的文件路径 (CF_HDROP)
+// readClipboardFiles 读取剪贴板中资源管理器复制的文件路径 (CF_HDROP)
 func readClipboardFiles() []string {
 	hClip, err := win.OpenClipboard(win.HWND(0))
 	if err != nil {
@@ -1930,6 +1936,46 @@ func readClipboardFiles() []string {
 		return nil
 	}
 	return parseHDROP(data)
+}
+
+// readClipboardText 读取剪贴板里的纯文本 (CF_UNICODETEXT)
+func readClipboardText() string {
+	hClip, err := win.OpenClipboard(win.HWND(0))
+	if err != nil {
+		return ""
+	}
+	defer hClip.CloseClipboard()
+	avail, err := hClip.IsClipboardFormatAvailable(co.CF_UNICODETEXT)
+	if err != nil || !avail {
+		return ""
+	}
+	data, err := hClip.GetClipboardData(co.CF_UNICODETEXT)
+	if err != nil || len(data) < 2 {
+		return ""
+	}
+	u := make([]uint16, len(data)/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(data[i*2:])
+	}
+	for i, c := range u {
+		if c == 0 {
+			u = u[:i]
+			break
+		}
+	}
+	return string(utf16.Decode(u))
+}
+
+// readClipboardPaths 读取剪贴板里的可用路径: 优先资源管理器复制的文件 (CF_HDROP),
+// 否则把剪贴板文本当作路径解析 (复制文件夹地址 / 资源管理器地址栏 / 属性里的位置)
+func readClipboardPaths() []string {
+	if files := readClipboardFiles(); len(files) > 0 {
+		return files
+	}
+	if txt := readClipboardText(); txt != "" {
+		return parsePathText(txt)
+	}
+	return nil
 }
 
 // 解析剪贴板 CF_HDROP: 前 20 字节 DROPFILES 结构 + 之后的文件列表

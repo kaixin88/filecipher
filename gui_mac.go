@@ -1,11 +1,12 @@
 //go:build darwin
 
-// gui_mac.go — 蓝天文件加密解密 macOS 图形界面 (Fyne v2, v2.5 现代主题)
+// gui_mac.go — 蓝天文件加密解密 macOS 图形界面 (Fyne v2, v2.6 现代主题)
 //
 // 与 Windows 版 (gui.go, windigo + GDI+ 自绘) 共享同一份加密核心 core.go 与
 // 同一套视觉语言: 浅灰蓝背景 + 白色圆角卡片 + 蓝色主按钮 + 胶囊状态徽章。
 // 同一份 .fcp 文件可在 macOS / Windows 之间互相解密, 格式完全兼容。
 // v2.5: 支持文件夹(打包后按 .fcp 加密/还原); 右键菜单仅 Windows 版提供。
+// v2.6: 支持从剪贴板粘贴文件/文件夹地址 (「粘贴地址」按钮)。
 
 package main
 
@@ -362,12 +363,13 @@ func (m *macUI) buildEmptyState() fyne.CanvasObject {
 	))
 	btn := mBtn("选择文件", true, m.onAdd)
 	btnDir := mBtn("选择文件夹", false, m.onAddFolder)
+	btnPaste := mBtn("粘贴地址", false, m.onPaste)
 	return container.NewVBox(
 		layout.NewSpacer(),
 		container.NewCenter(icon),
 		mcenter(700, 28, mtc("拖入文件或文件夹，或点击选择", 16, mText, true)),
-		mcenter(700, 20, mtc("支持一次拖入多个文件 / 文件夹 · 也可从访达（Finder）直接拖入", 12, mText2, false)),
-		container.NewCenter(container.NewHBox(mfix(140, 42, btn), mfix(150, 42, btnDir))),
+		mcenter(700, 20, mtc("支持一次拖入多个文件 / 文件夹 · 也可复制文件或文件夹地址后点「粘贴地址」", 12, mText2, false)),
+		container.NewCenter(container.NewHBox(mfix(130, 42, btn), mfix(140, 42, btnDir), mfix(130, 42, btnPaste))),
 		layout.NewSpacer(),
 	)
 }
@@ -377,11 +379,14 @@ func (m *macUI) buildListState() fyne.CanvasObject {
 	addBtn.Importance = widget.LowImportance
 	addDirBtn := widget.NewButton("添加文件夹", m.onAddFolder)
 	addDirBtn.Importance = widget.LowImportance
+	pasteBtn := widget.NewButton("粘贴地址", m.onPaste)
+	pasteBtn.Importance = widget.LowImportance
 	clrBtn := widget.NewButton("清空", m.clearFiles)
 	clrBtn.Importance = widget.LowImportance
 	if m.busy.Load() {
 		addBtn.Disable()
 		addDirBtn.Disable()
+		pasteBtn.Disable()
 		clrBtn.Disable()
 	}
 	head := container.NewHBox(
@@ -390,6 +395,7 @@ func (m *macUI) buildListState() fyne.CanvasObject {
 		layout.NewSpacer(),
 		mfix(84, 32, addBtn),
 		mfix(96, 32, addDirBtn),
+		mfix(96, 32, pasteBtn),
 		mfix(64, 32, clrBtn),
 	)
 	rows := container.NewVBox()
@@ -587,6 +593,24 @@ func (m *macUI) onAddFolder() {
 	}, m.win)
 	d.SetTitleText("选择要处理的文件夹")
 	d.Show()
+}
+
+func (m *macUI) onPaste() {
+	if m.busy.Load() {
+		return
+	}
+	text := ""
+	if cb := fyne.CurrentApp().Clipboard(); cb != nil {
+		text = cb.Content()
+	}
+	paths := parsePathText(text)
+	if len(paths) == 0 {
+		m.statusKind = skIdle
+		m.status = "剪贴板里没有可用的文件或文件夹地址：先在访达里拷贝文件夹（或复制路径）再点「粘贴地址」"
+		m.rebuild()
+		return
+	}
+	m.ingestPaths(paths, "粘贴")
 }
 
 func (m *macUI) onDrop(_ fyne.Position, uris []fyne.URI) {

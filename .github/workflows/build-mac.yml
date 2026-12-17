@@ -50,8 +50,8 @@ jobs:
             <key>CFBundleName</key><string>蓝天文件加密解密</string>
             <key>CFBundleDisplayName</key><string>蓝天文件加密解密</string>
             <key>CFBundleIdentifier</key><string>com.kaixin88.filecipher</string>
-            <key>CFBundleVersion</key><string>2.5</string>
-            <key>CFBundleShortVersionString</key><string>2.5</string>
+            <key>CFBundleVersion</key><string>2.6</string>
+            <key>CFBundleShortVersionString</key><string>2.6</string>
             <key>CFBundleExecutable</key><string>FileCipher</string>
             <key>CFBundleIconFile</key><string>FileCipher.icns</string>
             <key>CFBundlePackageType</key><string>APPL</string>
