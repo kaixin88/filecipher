@@ -65,9 +65,8 @@ jobs:
 
       - name: Package zip
         run: |
-          cd build
-          zip -qry ../FileCipher-mac.zip "蓝天快速加密解密.app"
-          cd ..
+          # ditto 打包会正确写入 UTF-8 文件名标记, Windows 解压不乱码
+          ditto -c -k --sequesterRsrc --keepParent "build/蓝天快速加密解密.app" FileCipher-mac.zip
           ls -lh FileCipher-mac.zip
 
       - uses: actions/upload-artifact@v4
