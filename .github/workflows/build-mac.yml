@@ -65,8 +65,26 @@ jobs:
 
       - name: Package zip
         run: |
-          # ditto 打包会正确写入 UTF-8 文件名标记, Windows 解压不乱码
-          ditto -c -k --sequesterRsrc --keepParent "build/蓝天快速加密解密.app" FileCipher-mac.zip
+          # 用 python zipfile 打包: 中文文件名带 UTF-8 标记 (flag 0x800), Windows 解压不乱码; 保留可执行权限
+          python3 - <<'PY'
+          import os, zipfile
+          root = "build"
+          app = "蓝天快速加密解密.app"
+          with zipfile.ZipFile("FileCipher-mac.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for base, dirs, files in os.walk(os.path.join(root, app)):
+                  dirs.sort(); files.sort()
+                  for d in dirs:
+                      p = os.path.join(base, d)
+                      zi = zipfile.ZipInfo(os.path.relpath(p, root) + "/")
+                      zi.external_attr = ((os.stat(p).st_mode & 0xFFFF) << 16) | 0x10
+                      z.writestr(zi, b"")
+                  for f in files:
+                      p = os.path.join(base, f)
+                      zi = zipfile.ZipInfo.from_file(p, os.path.relpath(p, root))
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      with open(p, "rb") as fh:
+                          z.writestr(zi, fh.read())
+          PY
           ls -lh FileCipher-mac.zip
 
       - uses: actions/upload-artifact@v4
