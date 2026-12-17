@@ -476,7 +476,23 @@ var editSubclassProc = syscall.NewCallback(func(hwnd, msg, wp, lp uintptr) uintp
 			case 0x09: // Tab -> 下一个输入框
 				gApp.focusNextEdit(win.HWND(hwnd))
 				return 0
+			case 0x56: // 'V': 剪贴板里是文件时, 在输入框里 Ctrl+V 也粘贴文件
+				if ctrlDown() && len(readClipboardFiles()) > 0 {
+					gApp.onPaste()
+					return 0 // 消费按键, 不让输入框粘贴文本
+				}
+				// 剪贴板不是文件: 放行, 输入框照常粘贴文本
 			}
+		}
+	case 0x0102: // WM_CHAR: TranslateMessage 会把 Ctrl+V 额外转成 WM_CHAR 0x16 (SYN),
+		// EDIT 收到 0x16 会再次触发 WM_PASTE → 导致文件被粘贴两次; 已在 WM_KEYDOWN 处理过, 这里吞掉
+		if wp == 0x16 && gApp != nil && len(readClipboardFiles()) > 0 {
+			return 0
+		}
+	case 0x0302: // WM_PASTE (输入框右键菜单"粘贴"): 剪贴板是文件时同样粘贴文件
+		if gApp != nil && len(readClipboardFiles()) > 0 {
+			gApp.onPaste()
+			return 0
 		}
 	}
 	return win.HWND(hwnd).DefSubclassProc(co.WM(msg), win.WPARAM(wp), win.LPARAM(lp))
