@@ -3,7 +3,7 @@ name: Build macOS
 on:
   push:
     branches: [ main ]
-    paths: [ '*.go', 'go.mod', 'go.sum', '.github/workflows/build-mac.yml' ]
+    paths: [ '*.go', 'go.mod', 'go.sum', 'icon.png', '.github/workflows/build-mac.yml' ]
   workflow_dispatch:
 
 jobs:
@@ -26,22 +26,34 @@ jobs:
       - name: lipo -> universal binary
         run: lipo -create -output build/FileCipher build/FileCipher-arm64 build/FileCipher-amd64
 
-      - name: Assemble FileCipher.app
+      - name: Build icns icon
         run: |
-          APP="build/FileCipher.app"
-          mkdir -p "$APP/Contents/MacOS"
+          mkdir -p build/icon.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s icon.png --out build/icon.iconset/icon_${s}x${s}.png >/dev/null
+            d=$((s * 2))
+            sips -z $d $d icon.png --out build/icon.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns build/icon.iconset -o build/FileCipher.icns
+
+      - name: Assemble app bundle
+        run: |
+          APP="build/蓝天快速加密解密.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp build/FileCipher "$APP/Contents/MacOS/FileCipher"
+          cp build/FileCipher.icns "$APP/Contents/Resources/FileCipher.icns"
           cat > "$APP/Contents/Info.plist" <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>FileCipher</string>
-            <key>CFBundleDisplayName</key><string>FileCipher</string>
+            <key>CFBundleName</key><string>蓝天快速加密解密</string>
+            <key>CFBundleDisplayName</key><string>蓝天快速加密解密</string>
             <key>CFBundleIdentifier</key><string>com.kaixin88.filecipher</string>
-            <key>CFBundleVersion</key><string>2.3</string>
-            <key>CFBundleShortVersionString</key><string>2.3</string>
+            <key>CFBundleVersion</key><string>2.4</string>
+            <key>CFBundleShortVersionString</key><string>2.4</string>
             <key>CFBundleExecutable</key><string>FileCipher</string>
+            <key>CFBundleIconFile</key><string>FileCipher.icns</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
             <key>NSHighResolutionCapable</key><true/>
@@ -49,12 +61,12 @@ jobs:
           </dict>
           </plist>
           EOF
-          codesign --force --deep -s - "$APP"
+          codesign --force --deep --sign - "$APP"
 
       - name: Package zip
         run: |
           cd build
-          zip -qry ../FileCipher-mac.zip FileCipher.app
+          zip -qry ../FileCipher-mac.zip "蓝天快速加密解密.app"
           cd ..
           ls -lh FileCipher-mac.zip
 

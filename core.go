@@ -34,7 +34,21 @@ const (
 	HEADER_SIZE = 4 + 1 + SALT_LEN + NONCE_LEN + 8
 )
 
-const VERSION_INFO = "FileCipher v2.3 (Go / AES-256-GCM / scrypt)"
+// AppName 应用显示名称
+const AppName = "蓝天快速加密解密"
+
+const VERSION_INFO = AppName + " v2.4 (Go / AES-256-GCM / scrypt)"
+
+// UIVersion 界面展示用版本号
+const UIVersion = "v2.4"
+
+// 界面状态类别 (Windows / macOS 共用)
+const (
+	skIdle = iota
+	skRun
+	skOK
+	skErr
+)
 
 // ---------- 密钥与加密原语 ----------
 
@@ -291,4 +305,74 @@ func buildOps(files []string, mode int) []bool {
 // isFCP 判断文件是否为 FileCipher 加密格式 (.fcp 后缀)
 func isFCP(p string) bool {
 	return strings.HasSuffix(strings.ToLower(p), ".fcp")
+}
+
+// ---------- 跨平台共享: 文件类型徽章 / 大小格式化 / 使用教程 ----------
+
+// fileBadgeInfo 文件类型徽章的语义信息 (各平台自行映射颜色与图标)
+type fileBadgeInfo struct {
+	Label string // 非空: 图标块内显示扩展名文字 (如 PDF)
+	Kind  string // 语义类型: lock/pdf/doc/xls/ppt/zip/img/txt/vid/aud/exe/file
+}
+
+func badgeFor(name string) fileBadgeInfo {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".fcp":
+		return fileBadgeInfo{Kind: "lock"}
+	case ".pdf":
+		return fileBadgeInfo{Label: "PDF", Kind: "pdf"}
+	case ".doc", ".docx", ".wps", ".rtf":
+		return fileBadgeInfo{Label: "DOC", Kind: "doc"}
+	case ".xls", ".xlsx", ".csv", ".et":
+		return fileBadgeInfo{Label: "XLS", Kind: "xls"}
+	case ".ppt", ".pptx", ".dps":
+		return fileBadgeInfo{Label: "PPT", Kind: "ppt"}
+	case ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2":
+		return fileBadgeInfo{Label: "ZIP", Kind: "zip"}
+	case ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".heic", ".tif", ".tiff":
+		return fileBadgeInfo{Label: "IMG", Kind: "img"}
+	case ".txt", ".md", ".log", ".ini", ".json", ".xml":
+		return fileBadgeInfo{Label: "TXT", Kind: "txt"}
+	case ".mp4", ".mov", ".avi", ".mkv", ".wmv":
+		return fileBadgeInfo{Label: "VID", Kind: "vid"}
+	case ".mp3", ".wav", ".flac", ".aac", ".m4a":
+		return fileBadgeInfo{Label: "AUD", Kind: "aud"}
+	case ".exe", ".msi", ".dll", ".bat", ".cmd":
+		return fileBadgeInfo{Label: "EXE", Kind: "exe"}
+	default:
+		return fileBadgeInfo{Kind: "file"}
+	}
+}
+
+// humanSize 把字节数格式化为易读大小
+func humanSize(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	v := float64(n)
+	for _, u := range units {
+		v /= 1024
+		if v < 1024 || u == "TB" {
+			if v < 10 {
+				return fmt.Sprintf("%.1f %s", v, u)
+			}
+			return fmt.Sprintf("%.0f %s", v, u)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+// helpStep 使用教程中的一个步骤 (Windows / macOS 界面共用同一份文案)
+type helpStep struct {
+	Title string
+	Desc  string
+}
+
+var HelpSteps = []helpStep{
+	{"添加文件", "把文件拖进窗口，或点「选择文件」；Windows 上还支持 Ctrl+V 粘贴在资源管理器里复制的文件。可一次添加多个。"},
+	{"输入密码", "默认 123，建议改成自己的密码。加密需要两次输入一致；点密码框右侧的眼睛图标可查看密码。"},
+	{"选择输出位置", "默认保存在源文件旁边：加密生成「原文件名.fcp」，解密还原成原文件名；也可以指定其他目录。"},
+	{"点击按钮", "「智能处理」自动识别：.fcp 文件解密，其他文件加密；也可用「仅加密」「仅解密」强制指定。"},
+	{"解密收到的文件", "把收到的 .fcp 文件拖进来，输入对方告知的密码，点「智能处理」即可还原出原文件。"},
 }

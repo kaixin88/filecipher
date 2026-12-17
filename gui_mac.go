@@ -1,133 +1,563 @@
 //go:build darwin
 
-// FileCipher macOS 图形界面 (Fyne v2)。
-// 与 Windows 版 (gui.go, windigo) 共享纯 Go 加密核心 core.go:
-//   同一份 .fcp 文件可在 macOS / Windows 之间互相解密, 格式完全兼容。
+// gui_mac.go — 蓝天快速加密解密 macOS 图形界面 (Fyne v2, v2.4 现代主题)
 //
-// 功能对齐 Windows 版:
-//   - 文件列表 (拖入 Finder 文件 / 添加文件按钮 / 逐行移除 / 清空)
-//   - 智能处理 (自动识别: .fcp -> 解密, 其余 -> 加密)
-//   - 开始加密 / 开始解密 双按钮
-//   - 默认密码 123; 存在加密任务时校验两次密码一致
-//   - 输出目录默认与源文件相同 (可指定)
-//   - 进度条 / 状态栏 / 完成或错误弹窗
+// 与 Windows 版 (gui.go, windigo + GDI+ 自绘) 共享同一份加密核心 core.go 与
+// 同一套视觉语言: 浅灰蓝背景 + 白色圆角卡片 + 蓝色主按钮 + 胶囊状态徽章。
+// 同一份 .fcp 文件可在 macOS / Windows 之间互相解密, 格式完全兼容。
 
 package main
 
 import (
+	_ "embed"
 	"fmt"
+	"image/color"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
-// macUI macOS 界面状态
+//go:embed icon.png
+var iconPNG []byte
+
+const (
+	macW = 920
+	macH = 700
+)
+
+// ---------- 配色 (与 Windows 版一致) ----------
+
+var (
+	mBg        = color.NRGBA{0xF3, 0xF5, 0xFA, 0xFF}
+	mCard      = color.NRGBA{0xFF, 0xFF, 0xFF, 0xFF}
+	mBorder    = color.NRGBA{0xE4, 0xE9, 0xF2, 0xFF}
+	mBorder2   = color.NRGBA{0xCB, 0xD5, 0xE1, 0xFF}
+	mText      = color.NRGBA{0x0F, 0x17, 0x2A, 0xFF}
+	mText2     = color.NRGBA{0x64, 0x74, 0x8B, 0xFF}
+	mText3     = color.NRGBA{0x94, 0xA3, 0xB8, 0xFF}
+	mPrimary   = color.NRGBA{0x25, 0x63, 0xEB, 0xFF}
+	mPrimSoft  = color.NRGBA{0xEF, 0xF6, 0xFF, 0xFF}
+	mSuccess   = color.NRGBA{0x05, 0x96, 0x69, 0xFF}
+	mSuccSoft  = color.NRGBA{0xEC, 0xFD, 0xF5, 0xFF}
+	mDanger    = color.NRGBA{0xDC, 0x26, 0x26, 0xFF}
+	mDangerSft = color.NRGBA{0xFE, 0xF2, 0xF2, 0xFF}
+	mWarn      = color.NRGBA{0xB4, 0x53, 0x09, 0xFF}
+	mWarnSoft  = color.NRGBA{0xFF, 0xFB, 0xEB, 0xFF}
+	mSeg       = color.NRGBA{0xEE, 0xF2, 0xF7, 0xFF}
+	mHover     = color.NRGBA{0x0F, 0x17, 0x2A, 0x14}
+	mPressed   = color.NRGBA{0x0F, 0x17, 0x2A, 0x28}
+	mClear     = color.NRGBA{0, 0, 0, 0}
+)
+
+// ---------- 自定义主题 ----------
+
+type fcTheme struct{ fyne.Theme }
+
+func (t *fcTheme) Color(n fyne.ThemeColorName, _ fyne.ThemeVariant) color.Color {
+	switch n {
+	case theme.ColorNameBackground:
+		return mBg
+	case theme.ColorNameForeground:
+		return mText
+	case theme.ColorNameButton:
+		return mCard
+	case theme.ColorNameDisabledButton:
+		return color.NRGBA{0xF1, 0xF5, 0xF9, 0xFF}
+	case theme.ColorNameDisabled:
+		return mText3
+	case theme.ColorNamePrimary:
+		return mPrimary
+	case theme.ColorNameForegroundOnPrimary:
+		return mCard
+	case theme.ColorNameInputBackground:
+		return mCard
+	case theme.ColorNameInputBorder:
+		return mBorder2
+	case theme.ColorNameSeparator:
+		return mBorder
+	case theme.ColorNamePlaceHolder:
+		return mText3
+	case theme.ColorNameHover:
+		return mHover
+	case theme.ColorNamePressed:
+		return mPressed
+	case theme.ColorNameFocus:
+		return color.NRGBA{0x25, 0x63, 0xEB, 0x40}
+	case theme.ColorNameSelection:
+		return color.NRGBA{0xBF, 0xDB, 0xFE, 0xFF}
+	case theme.ColorNameScrollBar:
+		return mBorder2
+	case theme.ColorNameScrollBarBackground:
+		return mClear
+	case theme.ColorNameSuccess:
+		return mSuccess
+	case theme.ColorNameError:
+		return mDanger
+	case theme.ColorNameWarning:
+		return color.NRGBA{0xD9, 0x77, 0x06, 0xFF}
+	case theme.ColorNameForegroundOnSuccess, theme.ColorNameForegroundOnError, theme.ColorNameForegroundOnWarning:
+		return mCard
+	case theme.ColorNameOverlayBackground:
+		return color.NRGBA{0x0F, 0x17, 0x2A, 0x80}
+	case theme.ColorNameMenuBackground:
+		return mCard
+	case theme.ColorNameHeaderBackground:
+		return mBg
+	case theme.ColorNameHyperlink:
+		return mPrimary
+	case theme.ColorNameShadow:
+		return color.NRGBA{0x0F, 0x17, 0x2A, 0x30}
+	}
+	return t.Theme.Color(n, theme.VariantLight)
+}
+
+func (t *fcTheme) Size(n fyne.ThemeSizeName) float32 {
+	switch n {
+	case theme.SizeNameText:
+		return 14
+	case theme.SizeNameCaptionText:
+		return 11
+	case theme.SizeNameHeadingText:
+		return 20
+	case theme.SizeNameSubHeadingText:
+		return 16
+	case theme.SizeNamePadding:
+		return 6
+	case theme.SizeNameInnerPadding:
+		return 10
+	case theme.SizeNameInputRadius:
+		return 10
+	case theme.SizeNameSelectionRadius:
+		return 8
+	case theme.SizeNameInputBorder:
+		return 1
+	case theme.SizeNameScrollBar:
+		return 6
+	case theme.SizeNameScrollBarSmall:
+		return 3
+	case theme.SizeNameInlineIcon:
+		return 18
+	}
+	return t.Theme.Size(n)
+}
+
+// ---------- 矢量图标 (SVG 资源) ----------
+
+const svgLogo = `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+<rect x="1" y="1" width="46" height="46" rx="12" fill="#2563EB"/>
+<path d="M17 22v-4a7 7 0 0 1 14 0v4" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/>
+<rect x="13.5" y="21" width="21" height="16" rx="4" fill="#FFFFFF"/>
+<circle cx="24" cy="28" r="2.6" fill="#2563EB"/>
+<rect x="22.4" y="28.5" width="3.2" height="6" rx="1.6" fill="#2563EB"/>
+</svg>`
+
+const svgUpload = `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28">
+<path d="M14 4v13" stroke="#2563EB" stroke-width="2.6" stroke-linecap="round"/>
+<path d="M8.5 9.5 14 4l5.5 5.5" fill="none" stroke="#2563EB" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M5 19v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3" fill="none" stroke="#2563EB" stroke-width="2.6" stroke-linecap="round"/>
+</svg>`
+
+const svgLockGreen = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+<path d="M6.5 9V7a3.5 3.5 0 0 1 7 0v2" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round"/>
+<rect x="4" y="9" width="12" height="9" rx="2.5" fill="#059669"/>
+</svg>`
+
+const svgFileGray = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+<path d="M5 2.5h6.5L15.5 6.5v11a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 17.5V4A1.5 1.5 0 0 1 5 2.5z" fill="#64748B"/>
+<rect x="6" y="10" width="7" height="1.6" rx="0.8" fill="#FFFFFF"/>
+<rect x="6" y="13" width="5" height="1.6" rx="0.8" fill="#FFFFFF"/>
+</svg>`
+
+var (
+	resLogoSVG   = fyne.NewStaticResource("logo.svg", []byte(svgLogo))
+	resUploadSVG = fyne.NewStaticResource("upload.svg", []byte(svgUpload))
+	resLockSVG   = fyne.NewStaticResource("lock.svg", []byte(svgLockGreen))
+	resFileSVG   = fyne.NewStaticResource("file.svg", []byte(svgFileGray))
+	resIconPNG   = fyne.NewStaticResource("icon.png", iconPNG)
+)
+
+// ---------- 小工具 ----------
+
+// mt 单行文本 (可指定颜色/字号/加粗)
+func mt(s string, size float32, col color.Color, bold bool) *canvas.Text {
+	return &canvas.Text{Text: s, Color: col, TextSize: size, TextStyle: fyne.TextStyle{Bold: bold}, Alignment: fyne.TextAlignLeading}
+}
+
+// mtc 水平居中文本
+func mtc(s string, size float32, col color.Color, bold bool) *canvas.Text {
+	t := mt(s, size, col, bold)
+	t.Alignment = fyne.TextAlignCenter
+	return t
+}
+
+// mr 圆角矩形
+func mr(fill, stroke color.Color, radius float32) *canvas.Rectangle {
+	return &canvas.Rectangle{FillColor: fill, StrokeColor: stroke, StrokeWidth: 1, CornerRadius: radius}
+}
+
+// mfix 固定尺寸容器
+func mfix(w, h float32, obj fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewGridWrapLayout(fyne.NewSize(w, h)), obj)
+}
+
+// mpad 自定义内边距
+func mpad(top, bottom, left, right float32, obj fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedLayout(top, bottom, left, right), obj)
+}
+
+// mcenter 固定单元格内居中
+func mcenter(w, h float32, obj fyne.CanvasObject) *fyne.Container {
+	return mfix(w, h, container.NewCenter(obj))
+}
+
+// mBtn 按钮 (primary=true 为蓝底主按钮)
+func mBtn(label string, primary bool, fn func()) *widget.Button {
+	b := widget.NewButton(label, fn)
+	if primary {
+		b.Importance = widget.HighImportance
+	} else {
+		b.Importance = widget.MediumImportance
+	}
+	return b
+}
+
+// mPill 胶囊徽章
+func mPill(text string, bg, fg color.Color) fyne.CanvasObject {
+	return container.NewStack(mr(bg, mClear, 11), mpad(3, 3, 9, 9, mtc(text, 11, fg, true)))
+}
+
+// macBadge 语义类型 -> 配色与图标
+func macBadge(kind string) (bg, fg color.Color, glyph string) {
+	switch kind {
+	case "lock":
+		return mSuccSoft, mSuccess, "lock"
+	case "pdf":
+		return color.NRGBA{0xFE, 0xE2, 0xE2, 0xFF}, color.NRGBA{0xDC, 0x26, 0x26, 0xFF}, ""
+	case "doc":
+		return color.NRGBA{0xDB, 0xEA, 0xFE, 0xFF}, mPrimary, ""
+	case "xls":
+		return color.NRGBA{0xD1, 0xFA, 0xE5, 0xFF}, mSuccess, ""
+	case "ppt":
+		return color.NRGBA{0xFF, 0xED, 0xD5, 0xFF}, color.NRGBA{0xEA, 0x58, 0x0C, 0xFF}, ""
+	case "zip":
+		return color.NRGBA{0xFE, 0xF3, 0xC7, 0xFF}, color.NRGBA{0xD9, 0x77, 0x06, 0xFF}, ""
+	case "img":
+		return color.NRGBA{0xF3, 0xE8, 0xFF, 0xFF}, color.NRGBA{0x93, 0x33, 0xEA, 0xFF}, ""
+	case "txt":
+		return color.NRGBA{0xE2, 0xE8, 0xF0, 0xFF}, color.NRGBA{0x47, 0x55, 0x69, 0xFF}, ""
+	case "vid":
+		return color.NRGBA{0xE0, 0xE7, 0xFF, 0xFF}, color.NRGBA{0x4F, 0x46, 0xE5, 0xFF}, ""
+	case "aud":
+		return color.NRGBA{0xFC, 0xE7, 0xF3, 0xFF}, color.NRGBA{0xDB, 0x27, 0x77, 0xFF}, ""
+	case "exe":
+		return color.NRGBA{0xE2, 0xE8, 0xF0, 0xFF}, color.NRGBA{0x33, 0x41, 0x55, 0xFF}, ""
+	default:
+		return mSeg, mText2, "file"
+	}
+}
+
+// shortenPath 过长路径中间省略 (保留头尾)
+func shortenPath(p string, maxLen int) string {
+	r := []rune(p)
+	if len(r) <= maxLen {
+		return p
+	}
+	head := maxLen/2 - 2
+	tail := maxLen - head - 1
+	return string(r[:head]) + "…" + string(r[len(r)-tail:])
+}
+
+// ---------- 界面状态 ----------
+
 type macUI struct {
 	win fyne.Window
 
-	files []string // 待处理文件 (已去重)
+	files  []string
+	states []int8 // 0 待处理 1 成功 2 失败
+	ops    []bool // 最近一次运行的操作 (true=加密)
 
-	scroll *container.Scroll
-	box    *fyne.Container
+	edtPw, edtPw2, edtOut   *widget.Entry
+	chkShow                 *widget.Check
+	btnSame, btnCustom      *widget.Button
+	btnBrowse               *widget.Button
+	btnEnc, btnDec, btnAuto *widget.Button
+	pb                      *widget.ProgressBar
 
-	edtPw  *widget.Entry // 密码 (默认 123)
-	edtPw2 *widget.Entry // 确认密码
-	edtOut *widget.Entry // 输出目录 (空 = 与源文件同目录)
+	statusText *canvas.Text
+	statusKind int
+	status     string
+	progRow    *fyne.Container
+	progPct    *canvas.Text
 
-	btnSmart *widget.Button
-	btnEnc   *widget.Button
-	btnDec   *widget.Button
-
-	pb  *widget.ProgressBar
-	lbl *widget.Label
-
-	busy atomic.Bool
+	customOut bool
+	busy      atomic.Bool
+	showProg  bool
+	progErr   bool
 }
 
-// ---------- 列表操作 ----------
+// ---------- 根布局 ----------
 
-func (m *macUI) addFiles(paths []string) int {
-	added := 0
-	for _, p := range paths {
-		dup := false
-		for _, e := range m.files {
-			if e == p {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			m.files = append(m.files, p)
-			added++
-		}
-	}
-	return added
+func (m *macUI) rebuild() {
+	m.win.SetContent(m.buildRoot())
 }
 
-func (m *macUI) removeFile(path string) {
-	out := m.files[:0]
-	for _, f := range m.files {
-		if f != path {
-			out = append(out, f)
-		}
-	}
-	m.files = out
-	m.refreshFiles()
+func (m *macUI) buildRoot() fyne.CanvasObject {
+	col := container.NewVBox(
+		mpad(0, 6, 0, 0, m.buildHeader()),
+		mpad(0, 4, 0, 0, m.buildFilesCard()),
+		mpad(0, 10, 0, 0, m.buildSettingsCard()),
+		m.buildFooter(),
+	)
+	content := container.New(layout.NewCustomPaddedLayout(16, 12, 24, 24), col)
+	return container.NewStack(mr(mBg, mClear, 0), content)
 }
 
-func (m *macUI) clearFiles() {
-	m.files = nil
-	m.refreshFiles()
+func (m *macUI) buildHeader() fyne.CanvasObject {
+	logo := mfix(40, 40, container.NewStack(
+		mr(mPrimary, mClear, 11),
+		container.NewCenter(mfix(28, 28, canvas.NewImageFromResource(resLogoSVG))),
+	))
+	titleRow := container.NewHBox(
+		mfix(186, 28, mt(AppName, 20, mText, true)),
+		mcenter(46, 28, mPill(UIVersion, mSeg, mText2)),
+	)
+	sub := mt("快速、安全、离线的文件加密工具 · AES-256-GCM", 12, mText2, false)
+	left := container.NewHBox(logo, mpad(0, 0, 8, 0, container.NewVBox(titleRow, sub)))
+	help := mBtn("使用说明", false, m.onHelp)
+	return container.NewHBox(left, layout.NewSpacer(), mcenter(108, 40, help))
 }
 
-// 重建文件列表行 (每行: 移除按钮 + 文件路径)
-func (m *macUI) refreshFiles() {
-	m.box.Objects = nil
-	for _, f := range m.files {
-		p := f
-		rm := widget.NewButton("✕", func() { m.removeFile(p) })
-		lab := widget.NewLabel(f)
-		row := container.NewBorder(nil, nil, nil, rm, lab)
-		m.box.Add(row)
-	}
-	m.box.Refresh()
-	m.scroll.Content = m.box
-	m.scroll.Refresh()
-	m.updateStatus(false)
-}
-
-func (m *macUI) updateStatus(running bool) {
-	if running {
-		return // 运行中由 worker 负责更新
-	}
-	if len(m.files) > 0 {
-		m.lbl.SetText(fmt.Sprintf("已添加 %d 个文件 · 支持从 Finder 拖入多文件", len(m.files)))
+func (m *macUI) buildFilesCard() fyne.CanvasObject {
+	var body fyne.CanvasObject
+	if len(m.files) == 0 {
+		body = m.buildEmptyState()
 	} else {
-		m.lbl.SetText("就绪 - 拖入文件或点 [添加文件], 密码默认 123")
+		body = m.buildListState()
 	}
+	return mfix(macW-48, 308, container.NewStack(mr(mCard, mBorder, 14), mpad(12, 10, 14, 14, body)))
+}
+
+func (m *macUI) buildEmptyState() fyne.CanvasObject {
+	icon := mfix(68, 68, container.NewStack(
+		mr(mPrimSoft, mClear, 34),
+		container.NewCenter(mfix(28, 28, canvas.NewImageFromResource(resUploadSVG))),
+	))
+	btn := mBtn("选择文件", true, m.onAdd)
+	return container.NewVBox(
+		layout.NewSpacer(),
+		container.NewCenter(icon),
+		mcenter(700, 28, mtc("拖入文件，或点击选择文件", 16, mText, true)),
+		mcenter(700, 20, mtc("支持一次拖入多个文件 · 也可从访达（Finder）直接拖入", 12, mText2, false)),
+		container.NewCenter(container.NewHBox(mfix(140, 42, btn))),
+		layout.NewSpacer(),
+	)
+}
+
+func (m *macUI) buildListState() fyne.CanvasObject {
+	addBtn := widget.NewButton("添加", m.onAdd)
+	addBtn.Importance = widget.LowImportance
+	clrBtn := widget.NewButton("清空", m.clearFiles)
+	clrBtn.Importance = widget.LowImportance
+	if m.busy.Load() {
+		addBtn.Disable()
+		clrBtn.Disable()
+	}
+	head := container.NewHBox(
+		mcenter(92, 32, mt("待处理文件", 14, mText, true)),
+		mcenter(54, 32, mPill(fmt.Sprintf("%d 个", len(m.files)), mPrimSoft, mPrimary)),
+		layout.NewSpacer(),
+		mfix(64, 32, addBtn),
+		mfix(64, 32, clrBtn),
+	)
+	rows := container.NewVBox()
+	for i, f := range m.files {
+		rows.Add(m.fileRow(i, f))
+	}
+	scroll := container.NewVScroll(rows)
+	return container.NewBorder(container.NewVBox(head, widget.NewSeparator()), nil, nil, nil, scroll)
+}
+
+func (m *macUI) fileRow(i int, path string) fyne.CanvasObject {
+	name := filepath.Base(path)
+	dir := shortenPath(filepath.Dir(path), 60)
+	bi := badgeFor(name)
+	tbg, tfg, glyph := macBadge(bi.Kind)
+	var tileBody fyne.CanvasObject
+	switch {
+	case bi.Label != "":
+		tileBody = container.NewCenter(mtc(bi.Label, 10, tfg, true))
+	case glyph == "lock":
+		tileBody = container.NewCenter(mfix(18, 18, canvas.NewImageFromResource(resLockSVG)))
+	default:
+		tileBody = container.NewCenter(mfix(18, 18, canvas.NewImageFromResource(resFileSVG)))
+	}
+	tile := mfix(36, 36, container.NewStack(mr(tbg, mClear, 9), tileBody))
+
+	nameLbl := widget.NewLabelWithStyle(name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	nameLbl.Truncation = fyne.TextTruncateEllipsis
+	dirLbl := mt(dir, 11, mText3, false)
+	mid := container.NewVBox(nameLbl, dirLbl)
+
+	var size int64
+	if fi, err := os.Stat(path); err == nil {
+		size = fi.Size()
+	}
+	sizeT := mt(humanSize(size), 11, mText2, false)
+	sizeT.Alignment = fyne.TextAlignTrailing
+
+	idx := i
+	rm := widget.NewButtonWithIcon("", theme.CancelIcon(), func() { m.removeAt(idx) })
+	rm.Importance = widget.LowImportance
+	if m.busy.Load() {
+		rm.Disable()
+	}
+
+	badge := m.rowBadge(idx, bi)
+	right := container.NewHBox(mcenter(76, 40, badge), mcenter(62, 40, sizeT), mcenter(34, 40, rm))
+	left := mcenter(46, 40, tile)
+	return container.NewStack(mr(mClear, mClear, 10), mpad(4, 4, 10, 6, container.NewBorder(nil, nil, left, right, mid)))
+}
+
+func (m *macUI) rowBadge(i int, bi fileBadgeInfo) fyne.CanvasObject {
+	enc := bi.Kind != "lock"
+	if m.ops != nil && i < len(m.ops) && i < len(m.states) && m.states[i] != 0 {
+		enc = m.ops[i]
+	}
+	if i < len(m.states) {
+		switch m.states[i] {
+		case 1:
+			if enc {
+				return mPill("已加密", mSuccSoft, mSuccess)
+			}
+			return mPill("已解密", mSuccSoft, mSuccess)
+		case 2:
+			return mPill("失败", mDangerSft, mDanger)
+		}
+	}
+	if enc {
+		return mPill("将加密", mPrimSoft, mPrimary)
+	}
+	return mPill("将解密", mSuccSoft, mSuccess)
+}
+
+func (m *macUI) buildSettingsCard() fyne.CanvasObject {
+	row1 := container.NewHBox(
+		mcenter(40, 40, mt("密码", 13, mText2, false)),
+		mfix(352, 40, m.edtPw),
+		mcenter(68, 40, mt("确认密码", 13, mText2, false)),
+		mfix(340, 40, m.edtPw2),
+	)
+	row2 := m.buildOutRow()
+	row3 := container.NewHBox(
+		mcenter(100, 26, m.chkShow),
+		layout.NewSpacer(),
+		mcenter(360, 26, mt("密码一旦遗忘将无法找回，请务必牢记。", 12, mWarn, false)),
+	)
+	col := container.NewVBox(row1, mpad(2, 0, 0, 0, row2), mpad(4, 0, 0, 0, row3))
+	return mfix(macW-48, 160, container.NewStack(mr(mCard, mBorder, 14), mpad(12, 10, 16, 16, col)))
+}
+
+func (m *macUI) buildOutRow() fyne.CanvasObject {
+	m.btnSame = mBtn("与源文件同目录", false, func() { m.setCustomOut(false) })
+	m.btnCustom = mBtn("指定目录", false, func() { m.setCustomOut(true) })
+	if m.customOut {
+		m.btnSame.Importance = widget.LowImportance
+		m.btnCustom.Importance = widget.HighImportance
+	} else {
+		m.btnSame.Importance = widget.HighImportance
+		m.btnCustom.Importance = widget.LowImportance
+	}
+	if m.busy.Load() {
+		m.btnSame.Disable()
+		m.btnCustom.Disable()
+	}
+	left := container.NewHBox(
+		mcenter(64, 40, mt("输出位置", 13, mText2, false)),
+		mfix(138, 40, m.btnSame),
+		mfix(92, 40, m.btnCustom),
+	)
+	var right fyne.CanvasObject
+	if m.customOut {
+		m.btnBrowse = mBtn("浏览…", false, m.onBrowse)
+		if m.busy.Load() {
+			m.btnBrowse.Disable()
+		}
+		right = container.NewHBox(mfix(424, 40, m.edtOut), mfix(84, 40, m.btnBrowse))
+	} else {
+		right = mcenter(520, 40, mt("加密生成「原文件名.fcp」 · 解密还原为原文件名", 12, mText3, false))
+	}
+	return container.NewHBox(left, mpad(0, 0, 8, 0, right))
+}
+
+func (m *macUI) buildFooter() fyne.CanvasObject {
+	statCol := mText2
+	switch m.statusKind {
+	case skRun:
+		statCol = mText
+	case skOK:
+		statCol = mSuccess
+	case skErr:
+		statCol = mDanger
+	}
+	m.statusText = mt(m.status, 13, statCol, false)
+	statusRow := container.NewHBox(mcenter(520, 26, m.statusText), layout.NewSpacer())
+
+	m.progPct = mt("0%", 12, mText2, true)
+	m.progPct.Alignment = fyne.TextAlignTrailing
+	m.pb = widget.NewProgressBar()
+	m.pb.Min = 0
+	m.pb.Max = 100
+	m.progRow = container.NewHBox(mcenter(46, 22, m.progPct), mfix(240, 12, m.pb))
+	if !m.showProg {
+		m.progRow.Hide()
+	}
+	top := container.NewBorder(nil, nil, nil, m.progRow, statusRow)
+
+	hint := mt("提示：混合拖入时，「智能处理」会自动加密普通文件、解密 .fcp 文件", 12, mText3, false)
+	m.btnEnc = mBtn("仅加密", false, func() { m.start(modeEnc) })
+	m.btnDec = mBtn("仅解密", false, func() { m.start(modeDec) })
+	m.btnAuto = mBtn("智能处理", true, func() { m.start(modeAuto) })
+	if m.busy.Load() {
+		m.btnEnc.Disable()
+		m.btnDec.Disable()
+		m.btnAuto.Disable()
+	}
+	btns := container.NewHBox(layout.NewSpacer(), mfix(110, 46, m.btnEnc), mfix(110, 46, m.btnDec), mfix(172, 46, m.btnAuto))
+	bottom := container.NewBorder(nil, nil, mcenter(460, 46, hint), btns)
+	return container.NewVBox(top, mpad(4, 0, 0, 0, bottom))
 }
 
 // ---------- 文件入口 ----------
 
 func (m *macUI) onAdd() {
+	if m.busy.Load() {
+		return
+	}
 	d := dialog.NewFileOpen(func(r fyne.URIReadCloser, err error) {
 		if err != nil || r == nil {
 			return
 		}
 		defer r.Close()
-		m.ingestPaths([]string{r.URI().Path()})
+		m.ingestPaths([]string{r.URI().Path()}, "添加")
 	}, m.win)
 	d.SetTitleText("选择要处理的文件")
 	d.Show()
 }
 
 func (m *macUI) onDrop(_ fyne.Position, uris []fyne.URI) {
+	if m.busy.Load() {
+		return
+	}
 	paths := make([]string, 0, len(uris))
 	for _, u := range uris {
 		if u.Scheme() != "file" {
@@ -138,18 +568,123 @@ func (m *macUI) onDrop(_ fyne.Position, uris []fyne.URI) {
 			paths = append(paths, p)
 		}
 	}
-	m.ingestPaths(paths)
+	m.ingestPaths(paths, "拖入")
 }
 
-// 统一入口: 去重加入 + 状态反馈
-func (m *macUI) ingestPaths(paths []string) {
-	if len(paths) == 0 {
+func (m *macUI) ingestPaths(paths []string, verb string) {
+	added := 0
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		dup := false
+		for _, e := range m.files {
+			if e == p {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		m.files = append(m.files, p)
+		m.states = append(m.states, 0)
+		added++
+	}
+	if added == 0 {
+		if len(paths) > 0 {
+			m.statusKind = skIdle
+			m.status = "文件已在列表中，未重复添加"
+			m.rebuild()
+		}
 		return
 	}
-	n := m.addFiles(paths)
-	if n > 0 {
-		m.refreshFiles()
+	m.ops = nil
+	m.statusKind = skIdle
+	m.status = fmt.Sprintf("已%s %d 个文件，共 %d 个待处理", verb, added, len(m.files))
+	m.rebuild()
+}
+
+func (m *macUI) removeAt(i int) {
+	if m.busy.Load() || i < 0 || i >= len(m.files) {
+		return
 	}
+	m.files = append(m.files[:i], m.files[i+1:]...)
+	if i < len(m.states) {
+		m.states = append(m.states[:i], m.states[i+1:]...)
+	}
+	if len(m.files) == 0 {
+		m.states = nil
+		m.ops = nil
+		m.statusKind = skIdle
+		m.status = "就绪：拖入文件开始，密码默认 123"
+	} else {
+		m.statusKind = skIdle
+		m.status = fmt.Sprintf("已移除，剩余 %d 个文件", len(m.files))
+	}
+	m.rebuild()
+}
+
+func (m *macUI) clearFiles() {
+	if m.busy.Load() || len(m.files) == 0 {
+		return
+	}
+	m.files = nil
+	m.states = nil
+	m.ops = nil
+	m.showProg = false
+	m.statusKind = skIdle
+	m.status = "就绪：拖入文件开始，密码默认 123"
+	m.rebuild()
+}
+
+func (m *macUI) onToggleShow(show bool) {
+	m.edtPw.Password = !show
+	m.edtPw.Refresh()
+	m.edtPw2.Password = !show
+	m.edtPw2.Refresh()
+}
+
+func (m *macUI) setCustomOut(custom bool) {
+	if m.busy.Load() || m.customOut == custom {
+		return
+	}
+	m.customOut = custom
+	m.rebuild()
+}
+
+func (m *macUI) onBrowse() {
+	if m.busy.Load() {
+		return
+	}
+	d := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
+		if err != nil || lu == nil {
+			return
+		}
+		m.edtOut.SetText(lu.Path())
+	}, m.win)
+	d.SetTitleText("选择输出目录")
+	d.Show()
+}
+
+func (m *macUI) onHelp() {
+	box := container.NewVBox()
+	for i, st := range HelpSteps {
+		num := mPill(fmt.Sprintf("%d", i+1), mPrimSoft, mPrimary)
+		titleRow := container.NewHBox(mcenter(32, 26, num), mfix(400, 26, mt(st.Title, 14, mText, true)))
+		desc := widget.NewLabel(st.Desc)
+		desc.Wrapping = fyne.TextWrapWord
+		box.Add(titleRow)
+		box.Add(mpad(0, 6, 38, 0, desc))
+	}
+	tips := container.NewStack(mr(mWarnSoft, mClear, 10), mpad(10, 10, 12, 12, container.NewVBox(
+		mt("密码一旦遗忘无法找回，请务必牢记。", 12, mWarn, false),
+		mt("Windows 与 Mac 的 .fcp 文件完全互通，可以互相加密、解密。", 12, mText2, false),
+	)))
+	box.Add(mpad(8, 0, 0, 0, tips))
+	content := mfix(540, 430, container.NewVScroll(box))
+	dialog.NewCustom("使用教程", "我知道了", content, m.win).Show()
 }
 
 // ---------- 处理 ----------
@@ -162,10 +697,8 @@ func (m *macUI) start(mode int) {
 		dialog.ShowInformation("提示", "请先添加要处理的文件", m.win)
 		return
 	}
-
 	files := append([]string(nil), m.files...)
 	ops := buildOps(files, mode)
-
 	needEnc := false
 	for _, op := range ops {
 		if op {
@@ -173,7 +706,6 @@ func (m *macUI) start(mode int) {
 			break
 		}
 	}
-
 	pw := m.edtPw.Text
 	if pw == "" {
 		dialog.ShowInformation("提示", "请输入密码", m.win)
@@ -189,195 +721,181 @@ func (m *macUI) start(mode int) {
 			return
 		}
 	}
-
-	outdir := strings.TrimSpace(m.edtOut.Text)
-	if outdir != "" {
+	outdir := ""
+	if m.customOut {
+		outdir = strings.TrimSpace(m.edtOut.Text)
+		if outdir == "" {
+			dialog.ShowInformation("提示", "请选择输出目录，或切回「与源文件同目录」", m.win)
+			return
+		}
 		if st, err := os.Stat(outdir); err != nil || !st.IsDir() {
-			dialog.ShowInformation("提示", "输出目录无效", m.win)
+			dialog.ShowInformation("提示", "输出目录不存在或不可用，请重新选择", m.win)
 			return
 		}
 	}
-
-	// 预检输出冲突
+	outs := make([]string, len(files))
 	conflict := 0
 	for i, f := range files {
-		if _, err := os.Stat(defaultOutpath(f, ops[i], outdir)); err == nil {
+		outs[i] = defaultOutpath(f, ops[i], outdir)
+		if _, err := os.Stat(outs[i]); err == nil {
 			conflict++
 		}
 	}
-
-	m.busy.Store(true)
-	m.setRunEnabled(false)
-	m.pb.SetValue(0)
-
-	if mode == modeAuto {
-		encN, decN := 0, 0
-		for _, op := range ops {
-			if op {
-				encN++
-			} else {
-				decN++
-			}
-		}
-		m.lbl.SetText(fmt.Sprintf("准备中... 自动识别: 加密 %d 个 / 解密 %d 个", encN, decN))
-	} else {
-		m.lbl.SetText("准备中...")
-	}
-
 	if conflict > 0 {
 		dialog.ShowConfirm("文件已存在",
-			fmt.Sprintf("%d 个输出文件已存在, 是否覆盖?", conflict),
+			fmt.Sprintf("有 %d 个输出文件已存在，继续处理将覆盖它们。", conflict),
 			func(ok bool) {
 				if ok {
-					m.goWorker(files, ops, pw, outdir)
+					m.launch(files, ops, outs, pw)
 				} else {
-					m.busy.Store(false)
-					m.setRunEnabled(true)
-					m.lbl.SetText("已取消")
+					m.statusKind = skIdle
+					m.status = "已取消"
+					m.rebuild()
 				}
 			}, m.win)
 		return
 	}
-	m.goWorker(files, ops, pw, outdir)
+	m.launch(files, ops, outs, pw)
 }
 
-func (m *macUI) setRunEnabled(en bool) {
-	if en {
-		m.btnSmart.Enable()
-		m.btnEnc.Enable()
-		m.btnDec.Enable()
+func (m *macUI) launch(files []string, ops []bool, outs []string, pw string) {
+	m.busy.Store(true)
+	m.ops = ops
+	m.states = make([]int8, len(files))
+	m.showProg = true
+	m.progErr = false
+	m.statusKind = skRun
+	encN, decN := 0, 0
+	for _, op := range ops {
+		if op {
+			encN++
+		} else {
+			decN++
+		}
+	}
+	if encN > 0 && decN > 0 {
+		m.status = fmt.Sprintf("准备中… 自动识别：加密 %d 个 / 解密 %d 个", encN, decN)
+	} else if encN > 0 {
+		m.status = fmt.Sprintf("准备中… 加密 %d 个文件", encN)
 	} else {
-		m.btnSmart.Disable()
-		m.btnEnc.Disable()
-		m.btnDec.Disable()
+		m.status = fmt.Sprintf("准备中… 解密 %d 个文件", decN)
+	}
+	m.rebuild()
+	go m.worker(files, ops, outs, pw)
+}
+
+func (m *macUI) applyProgress(pct int, label string) {
+	if m.pb != nil {
+		m.pb.SetValue(float64(pct))
+	}
+	if m.progPct != nil {
+		m.progPct.Text = fmt.Sprintf("%d%%", pct)
+		m.progPct.Refresh()
+	}
+	if m.statusText != nil {
+		m.statusText.Text = fmt.Sprintf("%s  %d%%", label, pct)
+		m.statusText.Refresh()
 	}
 }
 
-// 后台执行: 与 Windows 版 worker 逻辑一致
-func (m *macUI) goWorker(files []string, ops []bool, password, outdir string) {
-	go func() {
-		totalBytes := int64(0)
-		for _, f := range files {
-			if st, err := os.Stat(f); err == nil {
-				totalBytes += st.Size()
-			}
+func (m *macUI) worker(files []string, ops []bool, outs []string, pw string) {
+	totalBytes := int64(0)
+	for _, f := range files {
+		if st, err := os.Stat(f); err == nil {
+			totalBytes += st.Size()
 		}
-		if totalBytes == 0 {
-			totalBytes = 1
+	}
+	if totalBytes <= 0 {
+		totalBytes = 1
+	}
+	doneBefore := int64(0)
+	okN := 0
+	var firstErr string
+	lastPct := -1
+
+	for i, f := range files {
+		base := doneBefore
+		name := filepath.Base(f)
+		label := "正在加密：" + name
+		if !ops[i] {
+			label = "正在解密：" + name
 		}
-
-		okCount := 0
-		var firstErr string
-		doneBefore := int64(0)
-
-		for i, f := range files {
-			name := f
-			base := doneBefore
-
-			progress := func(done, total int64) {
-				pct := int((base + done) * 100 / totalBytes)
-				if pct > 100 {
-					pct = 100
-				}
-				fyne.Do(func() {
-					m.pb.SetValue(float64(pct) / 100.0)
-					m.lbl.SetText(fmt.Sprintf("处理中... %d%%", pct))
-				})
+		progress := func(done, total int64) {
+			pct := int((base + done) * 100 / totalBytes)
+			if pct > 100 {
+				pct = 100
 			}
-
-			var err error
-			if ops[i] {
-				err = encryptFile(f, defaultOutpath(f, true, outdir), password, progress)
-			} else {
-				err = decryptFile(f, defaultOutpath(f, false, outdir), password, progress)
+			if pct == lastPct {
+				return
 			}
-			if err != nil {
-				if firstErr == "" {
-					firstErr = fmt.Sprintf("%s: %v", name, err)
-				}
-			} else {
-				okCount++
-			}
-			if st, err2 := os.Stat(f); err2 == nil {
-				doneBefore += st.Size()
-			}
+			lastPct = pct
+			pctCopy := pct
+			fyne.Do(func() { m.applyProgress(pctCopy, label) })
 		}
-
-		fyne.Do(func() {
-			m.busy.Store(false)
-			m.setRunEnabled(true)
-			if firstErr != "" {
-				m.lbl.SetText("完成: 部分文件处理失败, 详情见弹窗")
-				dialog.ShowError(fmt.Errorf("%s", firstErr), m.win)
-			} else {
-				m.pb.SetValue(1)
-				m.lbl.SetText(fmt.Sprintf("完成: 成功处理 %d 个文件", okCount))
-				dialog.ShowInformation("完成", fmt.Sprintf("成功处理 %d 个文件", okCount), m.win)
+		var err error
+		if ops[i] {
+			err = encryptFile(f, outs[i], pw, progress)
+		} else {
+			err = decryptFile(f, outs[i], pw, progress)
+		}
+		if err != nil {
+			m.states[i] = 2
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("%s：%v", name, err)
 			}
-		})
-	}()
+		} else {
+			m.states[i] = 1
+			okN++
+		}
+		if st, err2 := os.Stat(f); err2 == nil {
+			doneBefore += st.Size()
+		}
+	}
+
+	fyne.Do(func() {
+		m.busy.Store(false)
+		m.showProg = true
+		if firstErr != "" {
+			m.progErr = true
+			m.statusKind = skErr
+			m.status = fmt.Sprintf("完成：成功 %d 个，失败 %d 个", okN, len(files)-okN)
+			m.rebuild()
+			dialog.ShowError(fmt.Errorf("%s", firstErr), m.win)
+		} else {
+			m.progErr = false
+			m.statusKind = skOK
+			m.status = fmt.Sprintf("完成：成功处理 %d 个文件", okN)
+			m.rebuild()
+			dialog.ShowInformation("完成", fmt.Sprintf("成功处理 %d 个文件", okN), m.win)
+		}
+	})
 }
 
 // ---------- 入口 ----------
 
 func runGUI() {
 	a := app.NewWithID("com.kaixin88.filecipher")
-	w := a.NewWindow("FileCipher - 文件加密/解密")
-	w.Resize(fyne.NewSize(800, 560))
+	a.Settings().SetTheme(&fcTheme{Theme: theme.DefaultTheme()})
+	a.SetIcon(resIconPNG)
+	w := a.NewWindow(AppName)
+	w.SetFixedSize(true)
+	w.Resize(fyne.NewSize(macW, macH))
 	w.CenterOnScreen()
 
-	m := &macUI{win: w}
+	m := &macUI{
+		win:        w,
+		statusKind: skIdle,
+		status:     "就绪：拖入文件开始，密码默认 123",
+	}
 	m.edtPw = widget.NewPasswordEntry()
 	m.edtPw.SetText("123")
 	m.edtPw2 = widget.NewPasswordEntry()
+	m.edtPw2.SetText("123")
 	m.edtOut = widget.NewEntry()
-	m.edtOut.SetPlaceHolder("留空 = 与源文件同目录")
-	btnBrowse := widget.NewButton("浏览...", func() {
-		d := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
-			if err != nil || lu == nil {
-				return
-			}
-			m.edtOut.SetText(lu.Path())
-		}, w)
-		d.SetTitleText("选择输出目录")
-		d.Show()
-	})
+	m.edtOut.SetPlaceHolder("选择输出目录…")
+	m.chkShow = widget.NewCheck("显示密码", m.onToggleShow)
 
-	m.box = container.NewVBox()
-	m.scroll = container.NewVScroll(m.box)
-
-	btnAdd := widget.NewButton("添加文件", m.onAdd)
-	btnClear := widget.NewButton("清空列表", m.clearFiles)
-
-	m.btnSmart = widget.NewButton("智 能 处 理", func() { m.start(modeAuto) })
-	m.btnEnc = widget.NewButton("开 始 加 密", func() { m.start(modeEnc) })
-	m.btnDec = widget.NewButton("开 始 解 密", func() { m.start(modeDec) })
-
-	m.pb = widget.NewProgressBar()
-	m.lbl = widget.NewLabel("就绪 - 拖入文件或点 [添加文件], 密码默认 123")
-
-	form := widget.NewForm()
-	form.Append("密码", m.edtPw)
-	form.Append("确认密码", m.edtPw2)
-	form.Append("输出目录", container.NewBorder(nil, nil, nil, btnBrowse, m.edtOut))
-
-	content := container.NewBorder(
-		container.NewVBox(
-			widget.NewLabel("支持从 Finder 拖入文件批量处理 · 解密自动跳过确认密码"),
-			form,
-			container.NewHBox(btnAdd, btnClear),
-		),
-		container.NewVBox(
-			container.NewHBox(m.btnSmart, m.btnEnc, m.btnDec),
-			m.pb,
-			m.lbl,
-		),
-		nil, nil,
-		m.scroll,
-	)
-	w.SetContent(content)
-
+	w.SetContent(m.buildRoot())
 	w.SetOnDropped(m.onDrop)
-	m.refreshFiles()
 	w.ShowAndRun()
 }
