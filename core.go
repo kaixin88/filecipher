@@ -7,6 +7,7 @@ package main
 //          然后逐块: 块长(4BE) + (nonce+ciphertext+tag)
 
 import (
+	"archive/zip"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -14,7 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -35,12 +38,12 @@ const (
 )
 
 // AppName 应用显示名称
-const AppName = "蓝天快速加密解密"
+const AppName = "蓝天文件加密解密"
 
-const VERSION_INFO = AppName + " v2.4 (Go / AES-256-GCM / scrypt)"
+const VERSION_INFO = AppName + " v2.5 (Go / AES-256-GCM / scrypt)"
 
 // UIVersion 界面展示用版本号
-const UIVersion = "v2.4"
+const UIVersion = "v2.5"
 
 // 界面状态类别 (Windows / macOS 共用)
 const (
@@ -279,6 +282,370 @@ func cleanupErr(f *os.File, dst string, err error) error {
 	return err
 }
 
+// ---------- 文件夹支持 ----------
+//
+// 方案: 文件夹先用 zip 打包(带专用注释标记), 再走与普通文件完全相同的
+// FCP1 (AES-256-GCM) 加密流程, 输出「文件夹名.fcp」。
+// 解密时先解出临时文件, 若检测到文件夹标记则自动解压还原出同名文件夹。
+// 文件本身仍是标准 .fcp 格式, 与普通文件加密结果无法从外观区分, 也兼容旧版解密。
+
+// FolderZipComment 文件夹归档 zip 的注释标记, 解密时据此识别
+const FolderZipComment = "FILECIPHER-FOLDER-v1"
+
+// pathSize 返回路径的字节大小: 文件取文件大小, 文件夹递归累加其中普通文件大小
+func pathSize(p string) int64 {
+	st, err := os.Stat(p)
+	if err != nil {
+		return 0
+	}
+	if !st.IsDir() {
+		return st.Size()
+	}
+	var total int64
+	_ = filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, e := d.Info(); e == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// isFolderArchive 判断一个 zip 文件是否由本程序打包的文件夹归档
+func isFolderArchive(zipPath string) bool {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	return zr.Comment == FolderZipComment
+}
+
+// zipFolder 把 srcDir 里的内容(不含顶层目录本身)打包为 zipPath, 并写入注释标记
+func zipFolder(srcDir, zipPath string, progress func(done, total int64)) error {
+	total := pathSize(srcDir)
+	if total < 1 {
+		total = 1
+	}
+	out, err := os.Create(zipPath)
+	if err != nil {
+		return fmt.Errorf("无法创建临时压缩包: %v", err)
+	}
+	zw := zip.NewWriter(out)
+	_ = zw.SetComment(FolderZipComment)
+	var done int64
+	walkErr := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == srcDir {
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		if mode&os.ModeSymlink != 0 {
+			return nil // 跳过符号链接, 避免循环
+		}
+		fh, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		fh.Name = name
+		if mode.IsDir() {
+			fh.Name = name + "/"
+			fh.Method = zip.Store
+			_, err = zw.CreateHeader(fh)
+			return err
+		}
+		if !mode.IsRegular() {
+			return nil // 跳过设备/管道等特殊文件
+		}
+		fin, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		fh.Method = zip.Deflate
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			fin.Close()
+			return err
+		}
+		n, copyErr := io.Copy(w, fin)
+		fin.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		done += n
+		if progress != nil {
+			progress(done, total)
+		}
+		return nil
+	})
+	closeErr := zw.Close()
+	fileErr := out.Close()
+	if walkErr != nil {
+		return fmt.Errorf("打包文件夹失败: %v", walkErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return fileErr
+}
+
+// forceRemoveAll 删除文件或整个文件夹(先去掉只读属性, 否则 Windows 下可能删不掉); 不存在时返回 nil
+func forceRemoveAll(p string) error {
+	if _, err := os.Lstat(p); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	_ = filepath.WalkDir(p, func(q string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			_ = os.Chmod(q, 0o600)
+		}
+		return nil
+	})
+	return os.RemoveAll(p)
+}
+
+// replacePath 把临时文件移动到最终位置; 目标已存在则覆盖(文件直接替换, 目录先移除)
+func replacePath(tmp, dst string) error {
+	if st, err := os.Lstat(dst); err == nil {
+		if st.IsDir() {
+			if err := forceRemoveAll(dst); err != nil {
+				return err
+			}
+		} else {
+			_ = os.Remove(dst)
+		}
+	}
+	return os.Rename(tmp, dst)
+}
+
+// unzipToDir 把 zipPath 解压还原为 dstDir 文件夹(dstDir 已存在则整体覆盖)
+func unzipToDir(zipPath, dstDir string, progress func(done, total int64)) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("压缩包损坏: %v", err)
+	}
+	defer zr.Close()
+	if abs, e := filepath.Abs(dstDir); e == nil {
+		dstDir = abs
+	}
+
+	parent := filepath.Dir(dstDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp(parent, ".fcp_unzip_")
+	if err != nil {
+		return fmt.Errorf("无法创建临时目录: %v", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	var total int64
+	for _, f := range zr.File {
+		total += int64(f.UncompressedSize64)
+	}
+	if total < 1 {
+		total = 1
+	}
+	var done int64
+	for _, f := range zr.File {
+		rel := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
+		if rel == "." || rel == "" {
+			continue
+		}
+		// 防路径穿越: 拒绝绝对路径、.. 与盘符
+		if strings.HasPrefix(rel, "/") || rel == ".." || strings.HasPrefix(rel, "../") || strings.Contains(rel, ":") {
+			return errors.New("压缩包内含有非法路径, 已中止")
+		}
+		target := filepath.Join(tmpDir, filepath.FromSlash(rel))
+		if !strings.HasPrefix(target, tmpDir+string(os.PathSeparator)) {
+			return errors.New("压缩包内含有非法路径, 已中止")
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return fmt.Errorf("解压失败: %v", err)
+		}
+		w, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		n, copyErr := io.Copy(w, rc)
+		rc.Close()
+		closeErr := w.Close()
+		if copyErr != nil {
+			return fmt.Errorf("解压失败: %v", copyErr)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if !f.Modified.IsZero() {
+			_ = os.Chtimes(target, f.Modified, f.Modified)
+		}
+		done += n
+		if progress != nil {
+			progress(done, total)
+		}
+	}
+	if err := forceRemoveAll(dstDir); err != nil {
+		return fmt.Errorf("无法覆盖已有文件或文件夹: %v", err)
+	}
+	if err := os.Rename(tmpDir, dstDir); err != nil {
+		return fmt.Errorf("还原文件夹失败: %v", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// encryptPath 加密路径: 普通文件直接加密; 文件夹先打 zip 再按 .fcp 加密
+func encryptPath(src, dst, password string, progress func(done, total int64)) error {
+	st, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("无法读取文件: %v", err)
+	}
+	if !st.IsDir() {
+		return encryptFile(src, dst, password, progress)
+	}
+	if abs, e := filepath.Abs(dst); e == nil {
+		dst = abs
+	}
+	est := pathSize(src)
+	if est < 1 {
+		est = 1
+	}
+	// 临时 zip 与目标 .fcp 放同一目录, 保证同盘且空间充足
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".fcp_zip_*")
+	if err != nil {
+		return fmt.Errorf("无法在输出目录创建临时文件: %v", err)
+	}
+	tmpZip := tmp.Name()
+	tmp.Close()
+	_ = os.Remove(tmpZip)
+	defer os.Remove(tmpZip)
+
+	// 打包占 25% 进度, 加密占 75%
+	zipProg := func(d, t int64) {
+		if progress == nil {
+			return
+		}
+		if t <= 0 {
+			t = 1
+		}
+		progress(int64(float64(d)/float64(t)*0.25*float64(est)), est)
+	}
+	if err := zipFolder(src, tmpZip, zipProg); err != nil {
+		return err
+	}
+	encProg := func(d, t int64) {
+		if progress == nil {
+			return
+		}
+		if t <= 0 {
+			t = 1
+		}
+		v := int64(0.25*float64(est)) + int64(float64(d)/float64(t)*0.75*float64(est))
+		if v > est {
+			v = est
+		}
+		progress(v, est)
+	}
+	return encryptFile(tmpZip, dst, password, encProg)
+}
+
+// decryptPath 解密路径: 普通 .fcp 还原为文件; 文件夹归档 .fcp 自动解压还原为文件夹
+func decryptPath(src, dst, password string, progress func(done, total int64)) error {
+	st, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("无法打开文件: %v", err)
+	}
+	if st.IsDir() {
+		return errors.New("这是文件夹，不能解密，请选择 .fcp 文件")
+	}
+	if abs, e := filepath.Abs(dst); e == nil {
+		dst = abs
+	}
+	// 先解到目标同目录的临时文件, 全部成功后再落到最终位置(失败不破坏已有输出)
+	tmpFile, err := os.CreateTemp(filepath.Dir(dst), ".fcp_dec_*")
+	if err != nil {
+		return fmt.Errorf("无法在输出目录创建临时文件: %v", err)
+	}
+	tmp := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmp)
+
+	var decTotal int64
+	decProg := func(d, t int64) {
+		decTotal = t
+		if progress != nil {
+			progress(d*85/100, t)
+		}
+	}
+	if err := decryptFile(src, tmp, password, decProg); err != nil {
+		return err
+	}
+	if !isFolderArchive(tmp) {
+		if err := replacePath(tmp, dst); err != nil {
+			return fmt.Errorf("写入输出文件失败: %v", err)
+		}
+		if progress != nil {
+			progress(decTotal, decTotal)
+		}
+		return nil
+	}
+	if decTotal < 1 {
+		decTotal = 1
+	}
+	zipProg := func(d, t int64) {
+		if progress == nil {
+			return
+		}
+		if t <= 0 {
+			t = 1
+		}
+		v := decTotal*85/100 + d*(decTotal*15/100)/t
+		if v > decTotal {
+			v = decTotal
+		}
+		progress(v, decTotal)
+	}
+	if err := unzipToDir(tmp, dst, zipProg); err != nil {
+		return err
+	}
+	if progress != nil {
+		progress(decTotal, decTotal)
+	}
+	return nil
+}
+
 // 运行模式 (跨平台共享, GUI 与 CLI 均使用)
 const (
 	modeAuto = 0 // 智能处理: 按扩展名自动识别 (.fcp -> 解密, 其余 -> 加密)
@@ -344,6 +711,14 @@ func badgeFor(name string) fileBadgeInfo {
 	}
 }
 
+// fileBadge 返回文件或文件夹的类型徽章信息
+func fileBadge(name string, isDir bool) fileBadgeInfo {
+	if isDir {
+		return fileBadgeInfo{Kind: "dir"}
+	}
+	return badgeFor(name)
+}
+
 // humanSize 把字节数格式化为易读大小
 func humanSize(n int64) string {
 	if n < 1024 {
@@ -370,9 +745,10 @@ type helpStep struct {
 }
 
 var HelpSteps = []helpStep{
-	{"添加文件", "把文件拖进窗口，或点「选择文件」；Windows 上还支持 Ctrl+V 粘贴在资源管理器里复制的文件。可一次添加多个。"},
+	{"添加文件 / 文件夹", "把文件或文件夹拖进窗口，或点「选择文件」「选择文件夹」；Windows 上还支持 Ctrl+V 粘贴。"},
 	{"输入密码", "默认 123，建议改成自己的密码。加密需要两次输入一致；点密码框右侧的眼睛图标可查看密码。"},
-	{"选择输出位置", "默认保存在源文件旁边：加密生成「原文件名.fcp」，解密还原成原文件名；也可以指定其他目录。"},
-	{"点击按钮", "「智能处理」自动识别：.fcp 文件解密，其他文件加密；也可用「仅加密」「仅解密」强制指定。"},
-	{"解密收到的文件", "把收到的 .fcp 文件拖进来，输入对方告知的密码，点「智能处理」即可还原出原文件。"},
+	{"选择输出位置", "默认保存在源文件旁边：加密生成「原名.fcp」，解密还原原文件或文件夹；也可以指定其他目录。"},
+	{"点击按钮", "「智能处理」自动识别：.fcp 文件解密，其他文件和文件夹加密；也可用「仅加密」「仅解密」。"},
+	{"右键菜单（Windows）", "双击程序目录里的「安装右键菜单.bat」，之后右键文件或文件夹就可以选「加密 / 解密」。"},
+	{"解密收到的文件", "把 .fcp 文件拖进来，输入对方告知的密码，点「智能处理」即可还原出原文件或文件夹。"},
 }

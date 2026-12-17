@@ -38,7 +38,7 @@ jobs:
 
       - name: Assemble app bundle
         run: |
-          APP="build/蓝天快速加密解密.app"
+          APP="build/蓝天文件加密解密.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp build/FileCipher "$APP/Contents/MacOS/FileCipher"
           cp build/FileCipher.icns "$APP/Contents/Resources/FileCipher.icns"
@@ -47,11 +47,11 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>蓝天快速加密解密</string>
-            <key>CFBundleDisplayName</key><string>蓝天快速加密解密</string>
+            <key>CFBundleName</key><string>蓝天文件加密解密</string>
+            <key>CFBundleDisplayName</key><string>蓝天文件加密解密</string>
             <key>CFBundleIdentifier</key><string>com.kaixin88.filecipher</string>
-            <key>CFBundleVersion</key><string>2.4</string>
-            <key>CFBundleShortVersionString</key><string>2.4</string>
+            <key>CFBundleVersion</key><string>2.5</string>
+            <key>CFBundleShortVersionString</key><string>2.5</string>
             <key>CFBundleExecutable</key><string>FileCipher</string>
             <key>CFBundleIconFile</key><string>FileCipher.icns</string>
             <key>CFBundlePackageType</key><string>APPL</string>
@@ -69,7 +69,7 @@ jobs:
           python3 - <<'PY'
           import os, zipfile
           root = "build"
-          app = "蓝天快速加密解密.app"
+          app = "蓝天文件加密解密.app"
           with zipfile.ZipFile("FileCipher-mac.zip", "w", zipfile.ZIP_DEFLATED) as z:
               for base, dirs, files in os.walk(os.path.join(root, app)):
                   dirs.sort(); files.sort()

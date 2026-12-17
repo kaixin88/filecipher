@@ -18,9 +18,11 @@ import (
 
 type color uint32 // 0xAARRGGBB
 
-func rgb(r, g, b uint32) color       { return color(0xFF000000 | r<<16 | g<<8 | b) }
-func rgba(r, g, b, a uint32) color   { return color(a<<24 | r<<16 | g<<8 | b) }
-func (c color) rgbRef() win.COLORREF { return win.COLORREF((uint32(c)&0xFF)<<16 | (uint32(c)&0xFF00) | (uint32(c)>>16)&0xFF) }
+func rgb(r, g, b uint32) color     { return color(0xFF000000 | r<<16 | g<<8 | b) }
+func rgba(r, g, b, a uint32) color { return color(a<<24 | r<<16 | g<<8 | b) }
+func (c color) rgbRef() win.COLORREF {
+	return win.COLORREF((uint32(c)&0xFF)<<16 | (uint32(c) & 0xFF00) | (uint32(c)>>16)&0xFF)
+}
 
 var (
 	dllGdip      = syscall.NewLazyDLL("gdiplus.dll")
@@ -104,10 +106,10 @@ func newCanvas(hdc win.HDC, w, h int32, scale float32) *canvas {
 	c := &canvas{hdc: hdc, w: w, h: h, scale: scale, fonts: map[fontKey]uintptr{}}
 	gpCall("GdipCreateFromHDC", uintptr(hdc), uintptr(unsafe.Pointer(&c.gfx)))
 	if c.gfx != 0 {
-		gpCall("GdipSetSmoothingMode", c.gfx, 4)      // AntiAlias
-		gpCall("GdipSetTextRenderingHint", c.gfx, 5)  // ClearTypeGridFit
-		gpCall("GdipSetPixelOffsetMode", c.gfx, 3)    // HighQuality
-		gpCall("GdipSetInterpolationMode", c.gfx, 7)  // NearestNeighbor? 7=Bilinear ok
+		gpCall("GdipSetSmoothingMode", c.gfx, 4)     // AntiAlias
+		gpCall("GdipSetTextRenderingHint", c.gfx, 5) // ClearTypeGridFit
+		gpCall("GdipSetPixelOffsetMode", c.gfx, 3)   // HighQuality
+		gpCall("GdipSetInterpolationMode", c.gfx, 7) // NearestNeighbor? 7=Bilinear ok
 	}
 	return c
 }

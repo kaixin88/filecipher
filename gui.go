@@ -2,13 +2,14 @@
 
 package main
 
-// gui.go — FileCipher Windows 图形界面 (v2.4 现代自绘 UI)
+// gui.go — 蓝天文件加密解密 Windows 图形界面 (v2.5 现代自绘 UI)
 //
 // 架构:
 //   - windigo 主窗口 (纯 Go Win32 绑定, 无 CGO, 启动毫秒级)
 //   - 全部界面元素用 GDI+ 离屏画布双缓冲自绘 (圆角卡片/矢量图标/微软雅黑)
 //   - 密码/输出目录输入框使用原生 EDIT 子窗口 (保留输入法/选中/密码圆点)
 //   - 后台 goroutine 执行加解密, 主线程 100ms timer 轮询进度刷新
+//   - v2.5: 支持文件夹(打包后按 .fcp 加密); 支持资源管理器右键菜单调用与单实例转发
 
 import (
 	"encoding/binary"
@@ -27,6 +28,7 @@ import (
 	"github.com/rodrigocfd/windigo/co"
 	"github.com/rodrigocfd/windigo/ui"
 	"github.com/rodrigocfd/windigo/win"
+	"golang.org/x/sys/windows/registry"
 )
 
 // ---------- 进度/状态共享变量 (worker goroutine -> UI 线程) ----------
@@ -121,6 +123,7 @@ type fileItem struct {
 	name  string
 	dir   string
 	size  int64
+	isDir bool
 	state int8 // 0 待处理, 1 成功, 2 失败
 }
 
@@ -129,8 +132,10 @@ const (
 	idNone = iota
 	idHelp
 	idPick
+	idPickDir
 	idPasteEmpty
 	idAdd
+	idAddDir
 	idPaste
 	idClear
 	idEye
@@ -175,6 +180,12 @@ type runPlan struct {
 	conflicts int
 }
 
+// launchReq 一次来自右键菜单 / 启动参数的「加入列表并预选模式」请求
+type launchReq struct {
+	mode  int
+	paths []string
+}
+
 var gApp *app
 
 type app struct {
@@ -212,6 +223,10 @@ type app struct {
 	runOps    []bool
 	lastOps   []bool
 
+	// 右键菜单启动
+	forcedMode int         // modeAuto / modeEnc / modeDec; 非 auto 时「智能处理」按此模式执行
+	inbox      []launchReq // 待并入列表的启动请求 (窗口线程消费)
+
 	// 底部状态
 	status     string
 	statusKind int
@@ -222,8 +237,8 @@ type app struct {
 	// 布局 (逻辑像素, layout() 计算)
 	rHelp                         rect
 	cardFiles, cardSet            rect
-	rPick, rPasteEmpty            rect
-	rAdd, rPaste, rClear          rect
+	rPick, rPickDir, rPasteEmpty  rect
+	rAdd, rAddDir, rPaste, rClear rect
 	listArea                      rect
 	rPwField, rPw2Field, rEye     rect
 	rOutField, rSeg, rSeg1, rSeg2 rect
@@ -236,18 +251,21 @@ type app struct {
 // ---------- Win32 动态调用 ----------
 
 var (
-	dllUser32              = syscall.NewLazyDLL("user32.dll")
-	dllGdi32               = syscall.NewLazyDLL("gdi32.dll")
-	dllDwmapi              = syscall.NewLazyDLL("dwmapi.dll")
-	procSetProcessDpiAware = dllUser32.NewProc("SetProcessDpiAwarenessContext")
-	procGetDpiForSystem    = dllUser32.NewProc("GetDpiForSystem")
-	procTrackMouseEvent    = dllUser32.NewProc("TrackMouseEvent")
-	procSetCursor          = dllUser32.NewProc("SetCursor")
-	procLoadCursorW        = dllUser32.NewProc("LoadCursorW")
-	procSetCapture         = dllUser32.NewProc("SetCapture")
-	procReleaseCapture     = dllUser32.NewProc("ReleaseCapture")
-	procCreateSolidBrush   = dllGdi32.NewProc("CreateSolidBrush")
-	procDwmSetWindowAttr   = dllDwmapi.NewProc("DwmSetWindowAttribute")
+	dllUser32               = syscall.NewLazyDLL("user32.dll")
+	dllGdi32                = syscall.NewLazyDLL("gdi32.dll")
+	dllDwmapi               = syscall.NewLazyDLL("dwmapi.dll")
+	procSetProcessDpiAware  = dllUser32.NewProc("SetProcessDpiAwarenessContext")
+	procGetDpiForSystem     = dllUser32.NewProc("GetDpiForSystem")
+	procTrackMouseEvent     = dllUser32.NewProc("TrackMouseEvent")
+	procSetCursor           = dllUser32.NewProc("SetCursor")
+	procLoadCursorW         = dllUser32.NewProc("LoadCursorW")
+	procSetCapture          = dllUser32.NewProc("SetCapture")
+	procReleaseCapture      = dllUser32.NewProc("ReleaseCapture")
+	procCreateSolidBrush    = dllGdi32.NewProc("CreateSolidBrush")
+	procDwmSetWindowAttr    = dllDwmapi.NewProc("DwmSetWindowAttribute")
+	procSendMessageTimeoutW = dllUser32.NewProc("SendMessageTimeoutW")
+	procShowWindow          = dllUser32.NewProc("ShowWindow")
+	procSetForegroundWindow = dllUser32.NewProc("SetForegroundWindow")
 )
 
 type trackMouseEvent struct {
@@ -288,13 +306,14 @@ func runGUI() {
 		}
 	}
 	a := &app{
-		scale:      scale,
-		cursorHand: loadCursor(32649),  // IDC_HAND
+		scale:       scale,
+		cursorHand:  loadCursor(32649), // IDC_HAND
 		cursorArrow: loadCursor(32512), // IDC_ARROW
-		status:     "就绪：拖入文件开始，密码默认 123",
-		statusKind: skIdle,
-		hover:      idNone,
-		pressed:    idNone,
+		status:      "就绪：拖入文件开始，密码默认 123",
+		statusKind:  skIdle,
+		hover:       idNone,
+		pressed:     idNone,
+		forcedMode:  modeAuto,
 	}
 	gApp = a
 	a.hInst, _ = win.GetModuleHandle("")
@@ -331,6 +350,11 @@ func runGUI() {
 		dwmSet(a.hwnd, 34, uint32(colBorder.rgbRef()))
 		a.createEdits()
 		a.positionEdits()
+		a.writePrimaryHwnd()
+		if len(gLaunchPaths) > 0 { // 右键菜单 / --encrypt / --decrypt 启动: 自动加入列表
+			a.inbox = append(a.inbox, launchReq{mode: gLaunchMode, paths: gLaunchPaths})
+			a.invalidate()
+		}
 		return 0
 	})
 	a.wnd.On().WmEraseBkgnd(func(p ui.WmEraseBkgnd) int { return 1 })
@@ -384,6 +408,21 @@ func runGUI() {
 	})
 	a.wnd.On().WmDropFiles(func(p ui.WmDropFiles) { a.onDrop(p.HDrop()) })
 	a.wnd.On().WmTimer(1, func() { a.onTick() })
+	a.wnd.On().WmCopyData(func(p ui.WmCopyData) bool {
+		// 另一个进程(右键菜单)把加密/解密请求转发给本窗口
+		cds := p.CopyDataStruct()
+		if cds == nil || cds.CbData == 0 || cds.LpData == 0 {
+			return false
+		}
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(cds.LpData)), cds.CbData)
+		mode, path, ok := parseLaunchPayload(string(buf))
+		if !ok {
+			return false
+		}
+		a.inbox = append(a.inbox, launchReq{mode: mode, paths: []string{path}})
+		a.bringToFront()
+		return true
+	})
 	a.wnd.On().WmCtlColorEdit(func(p ui.WmCtlColor) win.HBRUSH {
 		_, _ = p.Hdc().SetTextColor(colText.rgbRef())
 		_, _ = p.Hdc().SetBkColor(colWhite.rgbRef())
@@ -397,6 +436,7 @@ func runGUI() {
 		return 0
 	})
 	a.wnd.On().Wm(co.WM_DESTROY, func(p ui.Wm) uintptr {
+		a.removePrimaryHwndFile()
 		a.releaseBuffer()
 		if a.hfontEdit != 0 {
 			_ = a.hfontEdit.DeleteObject()
@@ -456,7 +496,9 @@ func (a *app) createEdits() {
 }
 
 // editSubclassProc 输入框子类化: 支持拖入文件 / Enter 直接开始 / Tab 切换输入框
-var editSubclassProc = syscall.NewCallback(func(hwnd, msg, wp, lp uintptr) uintptr {
+// 注意: SUBCLASSPROC 固定有 6 个参数 (hwnd, msg, wp, lp, uIdSubclass, dwRefData)。
+// 32 位下回调是 stdcall 由被调方清栈, 少声明参数会少弹 8 字节栈导致栈/堆损坏 (64 位调用方清栈才侥幸不出事)。
+var editSubclassProc = syscall.NewCallback(func(hwnd, msg, wp, lp, idSubclass, refData uintptr) uintptr {
 	switch msg {
 	case 0x0233: // WM_DROPFILES
 		if gApp != nil {
@@ -471,7 +513,7 @@ var editSubclassProc = syscall.NewCallback(func(hwnd, msg, wp, lp uintptr) uintp
 		if gApp != nil {
 			switch wp {
 			case 0x0D: // Enter -> 智能处理
-				gApp.onStart(modeAuto)
+				gApp.onStart(gApp.autoMode())
 				return 0
 			case 0x09: // Tab -> 下一个输入框
 				gApp.focusNextEdit(win.HWND(hwnd))
@@ -528,7 +570,7 @@ func (a *app) makeEdit(ctrlId int, password bool, text string) win.HWND {
 	}
 	_, _ = h.SendMessage(co.WM_SETFONT, win.WPARAM(a.hfontEdit), win.LPARAM(1))
 	_, _ = h.SendMessage(co.WM(0x00D3), 0x0003, win.LPARAM(0)) // EM_SETMARGINS: 左右 0
-	_, _ = h.SendMessage(co.WM(0x00C5), 256, 0)                 // EM_SETLIMITTEXT
+	_, _ = h.SendMessage(co.WM(0x00C5), 256, 0)                // EM_SETLIMITTEXT
 	if password {
 		_, _ = h.SendMessage(co.WM(0x00CC), win.WPARAM(0x25CF), 0) // EM_SETPASSWORDCHAR '●'
 	}
@@ -601,14 +643,16 @@ func (a *app) layout() {
 	a.cardFiles = rect{24, 80, uiW - 48, 308}
 	a.cardSet = rect{24, 400, uiW - 48, 160}
 	if len(a.items) == 0 {
-		a.rPick = rect{uiW/2 - 16 - 140, 288, 140, 42}
-		a.rPasteEmpty = rect{uiW/2 + 16, 288, 140, 42}
-		a.rAdd, a.rPaste, a.rClear = rect{}, rect{}, rect{}
+		a.rPick = rect{uiW/2 - 229, 288, 140, 42}
+		a.rPickDir = rect{uiW/2 - 75, 288, 150, 42}
+		a.rPasteEmpty = rect{uiW/2 + 89, 288, 140, 42}
+		a.rAdd, a.rAddDir, a.rPaste, a.rClear = rect{}, rect{}, rect{}, rect{}
 	} else {
 		a.rClear = rect{a.cardFiles.right() - 16 - 60, 95, 60, 30}
 		a.rPaste = rect{a.rClear.x - 6 - 60, 95, 60, 30}
-		a.rAdd = rect{a.rPaste.x - 6 - 72, 95, 72, 30}
-		a.rPick, a.rPasteEmpty = rect{}, rect{}
+		a.rAddDir = rect{a.rPaste.x - 6 - 96, 95, 96, 30}
+		a.rAdd = rect{a.rAddDir.x - 6 - 60, 95, 60, 30}
+		a.rPick, a.rPickDir, a.rPasteEmpty = rect{}, rect{}, rect{}
 	}
 	a.listArea = rect{24 + 8, 142, uiW - 48 - 16, 238}
 	a.rPwField = rect{88, 418, 360, 38}
@@ -682,12 +726,18 @@ func (a *app) hit(x, y int32) int32 {
 		if a.rPick.in(x, y) {
 			return idPick
 		}
+		if a.rPickDir.in(x, y) {
+			return idPickDir
+		}
 		if a.rPasteEmpty.in(x, y) {
 			return idPasteEmpty
 		}
 	} else {
 		if a.rAdd.in(x, y) {
 			return idAdd
+		}
+		if a.rAddDir.in(x, y) {
+			return idAddDir
 		}
 		if a.rPaste.in(x, y) {
 			return idPaste
@@ -802,6 +852,8 @@ func (a *app) trigger(id int32) {
 		a.setModal(modalNone)
 	case idPick, idAdd:
 		a.onAdd()
+	case idPickDir, idAddDir:
+		a.onAddFolder()
 	case idPaste, idPasteEmpty:
 		a.onPaste()
 	case idClear:
@@ -819,7 +871,7 @@ func (a *app) trigger(id int32) {
 	case idDec:
 		a.onStart(modeDec)
 	case idAuto:
-		a.onStart(modeAuto)
+		a.onStart(a.autoMode())
 	case idModalCancel:
 		a.closeModalCancel()
 	case idModalConfirm:
@@ -958,6 +1010,8 @@ func badgeStyle(kind string) (bg, fg color, glyph string) {
 		return rgb(0xFC, 0xE7, 0xF3), rgb(0xDB, 0x27, 0x77), ""
 	case "exe":
 		return rgb(0xE2, 0xE8, 0xF0), rgb(0x33, 0x41, 0x55), ""
+	case "dir":
+		return colPrimarySoft, colPrimary, icFolder
 	default:
 		return rgb(0xEE, 0xF2, 0xF7), rgb(0x64, 0x74, 0x8B), icPage
 	}
@@ -971,21 +1025,23 @@ func (a *app) paintFilesCard(cv *canvas) {
 		cx := int32(uiW / 2)
 		cv.circle(cx, 170, 34, colPrimarySoft)
 		cv.text(icUpload, cx-20, 150, 40, 40, fontIcon, 25, false, colPrimary, 1)
-		cv.text("拖入文件，或点击选择文件", 160, 218, 600, 28, fontUI, 16, true, colText, 1)
-		cv.text("支持一次拖入多个文件 · 也可 Ctrl+V 粘贴资源管理器里复制的文件", 110, 250, 700, 20, fontUI, 12, false, colText2, 1)
+		cv.text("拖入文件或文件夹，或点击选择", 160, 218, 600, 28, fontUI, 16, true, colText, 1)
+		cv.text("支持一次拖入多个文件 / 文件夹 · 也可 Ctrl+V 粘贴资源管理器里复制的文件", 110, 250, 700, 20, fontUI, 12, false, colText2, 1)
 		a.paintPrimary(cv, a.rPick, "选择文件", icFolderOpen, idPick, true)
+		a.paintSecondary(cv, a.rPickDir, "选择文件夹", icFolder, idPickDir, true)
 		a.paintSecondary(cv, a.rPasteEmpty, "粘贴剪贴板", icPaste, idPasteEmpty, true)
 		return
 	}
 	// 列表头
-	cv.text("待处理文件", 44, 92, 110, 32, fontUI, 14, true, colText, 0)
-	tw := cv.measure("待处理文件", fontUI, 14, true)
-	cntText := fmt.Sprintf("%d 个", len(a.items))
+	cv.text("待处理", 44, 92, 110, 32, fontUI, 14, true, colText, 0)
+	tw := cv.measure("待处理", fontUI, 14, true)
+	cntText := fmt.Sprintf("%d 项", len(a.items))
 	cw := cv.measure(cntText, fontUI, 11, true) + 18
 	cv.roundRect(44+tw+8, 97, cw, 22, 11, colPrimarySoft)
 	cv.text(cntText, 44+tw+8, 97, cw, 22, fontUI, 11, true, colPrimary, 1)
 
 	a.paintGhost(cv, a.rAdd, "添加", icAdd, idAdd, a.busy)
+	a.paintGhost(cv, a.rAddDir, "添加文件夹", icFolder, idAddDir, a.busy)
 	a.paintGhost(cv, a.rPaste, "粘贴", icPaste, idPaste, a.busy)
 	a.paintGhost(cv, a.rClear, "清空", "", idClear, a.busy)
 	cv.fillRect(40, 136, c.w-32, 1, colDivider)
@@ -1008,7 +1064,7 @@ func (a *app) paintFilesCard(cv *canvas) {
 			cv.roundRect(rr.x, rr.y, rr.w, rr.h, 10, colRowHover)
 		}
 		// 文件类型图标
-		bi := badgeFor(it.name)
+		bi := fileBadge(it.name, it.isDir)
 		tbg, tfg, tglyph := badgeStyle(bi.Kind)
 		cv.roundRect(rr.x+12, rr.y+9, 36, 36, 9, tbg)
 		if bi.Label != "" {
@@ -1030,6 +1086,9 @@ func (a *app) paintFilesCard(cv *canvas) {
 		cv.text(icClose, rm.x, rm.y, rm.w, rm.h, fontIcon, 11, false, colX, 1)
 
 		sizeText := humanSize(it.size)
+		if it.isDir {
+			sizeText = "文件夹"
+		}
 		sizeRect := rect{rm.x - 8 - 68, rr.y + 16, 68, 22}
 		cv.text(sizeText, sizeRect.x, sizeRect.y, sizeRect.w, sizeRect.h, fontUI, 11, false, colText2, 2)
 
@@ -1138,7 +1197,7 @@ func (a *app) paintSettings(cv *canvas) {
 		a.paintField(cv, a.rOutField, focus == a.edOut)
 		a.paintSecondary(cv, a.rBrowse, "浏览…", "", idBrowse, true)
 	} else {
-		cv.text("加密生成「原文件名.fcp」 · 解密还原为原文件名", 332, 474, 540, 38, fontUI, 12, false, colText3, 0)
+		cv.text("加密生成「原名.fcp」 · 解密还原原文件 / 文件夹", 332, 474, 540, 38, fontUI, 12, false, colText3, 0)
 	}
 
 	// 第三行: 安全提示
@@ -1207,7 +1266,13 @@ func (a *app) paintFooter(cv *canvas) {
 	}
 
 	// 底部提示 + 操作按钮
-	cv.text("提示：混合拖入时，「智能处理」会自动加密普通文件、解密 .fcp 文件", 24, 612, 448, 46, fontUI, 12, false, colText3, 0)
+	hint := "提示：混合拖入时，「智能处理」会自动加密普通文件、解密 .fcp 文件"
+	if a.forcedMode == modeEnc {
+		hint = "已按右键菜单预选「加密」：输入密码后点「智能处理」开始"
+	} else if a.forcedMode == modeDec {
+		hint = "已按右键菜单预选「解密」：输入密码后点「智能处理」开始"
+	}
+	cv.text(hint, 24, 612, 448, 46, fontUI, 12, false, colText3, 0)
 	a.paintSecondary(cv, a.rEnc, "仅加密", "", idEnc, !a.busy)
 	a.paintSecondary(cv, a.rDec, "仅解密", "", idDec, !a.busy)
 	a.paintPrimary(cv, a.rAuto, "智能处理", icBolt, idAuto, !a.busy)
@@ -1359,19 +1424,19 @@ func (a *app) paintHelp(cv *canvas) {
 	}
 	cv.text(icClose, a.rHelpClose.x, a.rHelpClose.y, a.rHelpClose.w, a.rHelpClose.h, fontIcon, 11, false, colText2, 1)
 
-	y := int32(130)
+	y := int32(126)
 	for i, st := range HelpSteps {
-		cv.circle(205, y+13, 13, colPrimarySoft)
-		cv.text(fmt.Sprintf("%d", i+1), 192, y, 26, 26, fontUI, 12, true, colPrimary, 1)
-		cv.text(st.Title, 232, y, 460, 26, fontUI, 14, true, colText, 0)
-		cv.textWrap(st.Desc, 232, y+28, 490, 38, fontUI, 12, false, colText2, 0)
-		y += 64
+		cv.circle(205, y+12, 12, colPrimarySoft)
+		cv.text(fmt.Sprintf("%d", i+1), 192, y, 26, 24, fontUI, 12, true, colPrimary, 1)
+		cv.text(st.Title, 232, y, 460, 24, fontUI, 14, true, colText, 0)
+		cv.textWrap(st.Desc, 232, y+26, 490, 34, fontUI, 12, false, colText2, 0)
+		y += 56
 	}
 	// 底部提示框
-	cv.roundRect(192, 464, 536, 62, 10, colWarnSoft)
-	cv.text(icLock, 206, 474, 16, 18, fontIcon, 11, false, colWarn, 1)
-	cv.text("密码一旦遗忘无法找回，请务必牢记。", 228, 470, 480, 24, fontUI, 12, false, colWarn, 0)
-	cv.text("Windows 与 Mac 的 .fcp 文件完全互通，可以互相加密、解密。", 228, 493, 480, 24, fontUI, 12, false, colText2, 0)
+	cv.roundRect(192, 498, 536, 54, 10, colWarnSoft)
+	cv.text(icLock, 206, 505, 16, 18, fontIcon, 11, false, colWarn, 1)
+	cv.text("密码一旦遗忘无法找回，请务必牢记。", 228, 500, 480, 24, fontUI, 12, false, colWarn, 0)
+	cv.text("Windows 与 Mac 的 .fcp 文件完全互通，可以互相加密、解密。", 228, 522, 480, 24, fontUI, 12, false, colText2, 0)
 
 	a.paintPrimary(cv, a.rHelpOK, "我知道了", "", idHelpOK, true)
 }
@@ -1402,6 +1467,24 @@ func (a *app) onAdd() {
 	}
 }
 
+func (a *app) onAddFolder() {
+	if a.busy {
+		return
+	}
+	dir := pickFolder(a.hwnd, "选择要处理的文件夹")
+	if dir != "" {
+		a.ingest([]string{dir}, "添加")
+	}
+}
+
+// autoMode 「智能处理」实际使用的模式: 右键菜单预选了加密/解密时按预选执行
+func (a *app) autoMode() int {
+	if a.forcedMode == modeEnc || a.forcedMode == modeDec {
+		return a.forcedMode
+	}
+	return modeAuto
+}
+
 func (a *app) onDrop(hDrop win.HDROP) {
 	paths, err := hDrop.DragQueryFile()
 	defer hDrop.DragFinish()
@@ -1424,10 +1507,18 @@ func (a *app) onPaste() {
 }
 
 func (a *app) ingest(paths []string, verb string) {
+	a.ingestEx(paths, verb, false)
+}
+
+// ingestEx 把路径加入列表; keepMode=true 时不重置右键菜单预选模式
+func (a *app) ingestEx(paths []string, verb string, keepMode bool) {
+	if !keepMode {
+		a.forcedMode = modeAuto
+	}
 	added := 0
 	for _, p := range paths {
 		st, err := os.Stat(p)
-		if err != nil || st.IsDir() {
+		if err != nil {
 			continue
 		}
 		dup := false
@@ -1440,19 +1531,23 @@ func (a *app) ingest(paths []string, verb string) {
 		if dup {
 			continue
 		}
-		a.items = append(a.items, fileItem{path: p, name: filepath.Base(p), dir: filepath.Dir(p), size: st.Size()})
+		it := fileItem{path: p, name: filepath.Base(p), dir: filepath.Dir(p), isDir: st.IsDir()}
+		if !it.isDir {
+			it.size = st.Size()
+		}
+		a.items = append(a.items, it)
 		added++
 	}
 	if added == 0 {
 		if len(paths) > 0 {
-			a.setStatus(skIdle, "文件已在列表中，未重复添加")
+			a.setStatus(skIdle, "已在列表中，未重复添加")
 			a.invalidate()
 		}
 		return
 	}
 	a.scroll = a.maxScroll()
 	a.lastOps = nil
-	a.setStatus(skIdle, fmt.Sprintf("已%s %d 个文件，共 %d 个待处理", verb, added, len(a.items)))
+	a.setStatus(skIdle, fmt.Sprintf("已%s %d 项，共 %d 项待处理", verb, added, len(a.items)))
 	a.invalidate()
 }
 
@@ -1464,9 +1559,10 @@ func (a *app) removeAt(i int) {
 	if len(a.items) == 0 {
 		a.lastOps = nil
 		a.scroll = 0
+		a.forcedMode = modeAuto
 		a.setStatus(skIdle, "就绪：拖入文件开始，密码默认 123")
 	} else {
-		a.setStatus(skIdle, fmt.Sprintf("已移除，剩余 %d 个文件", len(a.items)))
+		a.setStatus(skIdle, fmt.Sprintf("已移除，剩余 %d 项", len(a.items)))
 	}
 	a.clampScroll()
 	a.invalidate()
@@ -1478,6 +1574,7 @@ func (a *app) onClear() {
 	}
 	a.items = nil
 	a.lastOps = nil
+	a.forcedMode = modeAuto
 	a.scroll = 0
 	a.showProg = false
 	a.setStatus(skIdle, "就绪：拖入文件开始，密码默认 123")
@@ -1514,7 +1611,7 @@ func (a *app) onBrowse() {
 	if a.busy {
 		return
 	}
-	dir := pickFolder(a.hwnd)
+	dir := pickFolder(a.hwnd, "选择输出目录")
 	if dir != "" && a.edOut != 0 {
 		_ = a.edOut.SetWindowText(dir)
 		a.invalidate()
@@ -1537,10 +1634,12 @@ func (a *app) onStart(mode int) {
 	}
 	ops := buildOps(paths, mode)
 	needEnc := false
-	for _, op := range ops {
+	for i, op := range ops {
 		if op {
 			needEnc = true
-			break
+		} else if a.items[i].isDir {
+			a.showToast(toastWarn, "文件夹只能加密，不能解密；请点「仅加密」或检查是否选错")
+			return
 		}
 	}
 	pw := a.editText(a.edPw)
@@ -1641,11 +1740,11 @@ func (a *app) launch(plan *runPlan) {
 		}
 	}
 	if encN > 0 && decN > 0 {
-		a.setStatus(skRun, fmt.Sprintf("准备中… 自动识别：加密 %d 个 / 解密 %d 个", encN, decN))
+		a.setStatus(skRun, fmt.Sprintf("准备中… 自动识别：加密 %d 项 / 解密 %d 项", encN, decN))
 	} else if encN > 0 {
-		a.setStatus(skRun, fmt.Sprintf("准备中… 加密 %d 个文件", encN))
+		a.setStatus(skRun, fmt.Sprintf("准备中… 加密 %d 项", encN))
 	} else {
-		a.setStatus(skRun, fmt.Sprintf("准备中… 解密 %d 个文件", decN))
+		a.setStatus(skRun, fmt.Sprintf("准备中… 解密 %d 项", decN))
 	}
 	a.invalidate()
 	go a.worker(plan)
@@ -1654,11 +1753,11 @@ func (a *app) launch(plan *runPlan) {
 // ---------- 后台处理 ----------
 
 func (a *app) worker(plan *runPlan) {
+	sizes := make([]int64, len(plan.paths))
 	totalBytes := int64(0)
-	for _, p := range plan.paths {
-		if st, err := os.Stat(p); err == nil {
-			totalBytes += st.Size()
-		}
+	for i, p := range plan.paths {
+		sizes[i] = pathSize(p)
+		totalBytes += sizes[i]
 	}
 	if totalBytes <= 0 {
 		totalBytes = 1
@@ -1685,9 +1784,9 @@ func (a *app) worker(plan *runPlan) {
 		}
 		var err error
 		if plan.ops[i] {
-			err = encryptFile(p, plan.outs[i], plan.pw, progress)
+			err = encryptPath(p, plan.outs[i], plan.pw, progress)
 		} else {
-			err = decryptFile(p, plan.outs[i], plan.pw, progress)
+			err = decryptPath(p, plan.outs[i], plan.pw, progress)
 		}
 		if err != nil {
 			results[i] = 2
@@ -1699,9 +1798,7 @@ func (a *app) worker(plan *runPlan) {
 			okN++
 		}
 		giResults.Store(append([]int8(nil), results...))
-		if st, err2 := os.Stat(p); err2 == nil {
-			doneBefore += st.Size()
-		}
+		doneBefore += sizes[i]
 	}
 	giCurIdx.Store(-1)
 	giOkN.Store(int64(okN))
@@ -1770,8 +1867,8 @@ func (a *app) onTick() {
 		}
 		if st == stDoneOK {
 			n := int(giOkN.Load())
-			a.setStatus(skOK, fmt.Sprintf("完成：成功处理 %d 个文件", n))
-			a.showToast(toastOK, fmt.Sprintf("成功处理 %d 个文件", n))
+			a.setStatus(skOK, fmt.Sprintf("完成：成功处理 %d 项", n))
+			a.showToast(toastOK, fmt.Sprintf("成功处理 %d 项", n))
 		} else {
 			okN := int(giOkN.Load())
 			failN := len(a.items) - okN
@@ -1781,9 +1878,16 @@ func (a *app) onTick() {
 					errMsg = s
 				}
 			}
-			a.setStatus(skErr, fmt.Sprintf("完成：成功 %d 个，失败 %d 个", okN, failN))
-			a.showToast(toastErr, fmt.Sprintf("成功 %d 个，失败 %d 个：%s", okN, failN, errMsg))
+			a.setStatus(skErr, fmt.Sprintf("完成：成功 %d 项，失败 %d 项", okN, failN))
+			a.showToast(toastErr, fmt.Sprintf("成功 %d 项，失败 %d 项：%s", okN, failN, errMsg))
 		}
+		changed = true
+	}
+	// 处理右键菜单 / 启动参数 / 转发来的请求 (空闲时才并入, 避免与正在运行的任务冲突)
+	if !a.busy && len(a.inbox) > 0 {
+		req := a.inbox[0]
+		a.inbox = a.inbox[1:]
+		a.applyLaunch(req.mode, req.paths)
 		changed = true
 	}
 	if changed {
@@ -1905,7 +2009,7 @@ func pickFiles(hwndOwner win.HWND) []string {
 	return out
 }
 
-func pickFolder(hwndOwner win.HWND) string {
+func pickFolder(hwndOwner win.HWND, title string) string {
 	rel := win.NewOleReleaser()
 	defer rel.Release()
 	var fod *win.IFileOpenDialog
@@ -1913,7 +2017,7 @@ func pickFolder(hwndOwner win.HWND) string {
 		co.CLSCTX_INPROC_SERVER, &fod); err != nil {
 		return ""
 	}
-	_ = fod.SetTitle("选择输出目录")
+	_ = fod.SetTitle(title)
 	_ = fod.SetOptions(co.FOS_PICKFOLDERS | co.FOS_FORCEFILESYSTEM)
 	if ok, _ := fod.Show(hwndOwner); !ok {
 		return ""
@@ -1929,4 +2033,227 @@ func pickFolder(hwndOwner win.HWND) string {
 // Ctrl 是否按下 (GetAsyncKeyState 与线程无关)
 func ctrlDown() bool {
 	return win.GetAsyncKeyState(co.VK_CONTROL)&0x8000 != 0
+}
+
+// ---------- 右键菜单启动: 单实例转发 ----------
+//
+// 右键菜单每次调用都会启动一个新进程。第一个进程成为主窗口后把自己的窗口句柄写到
+// primary.hwnd; 之后的进程通过 WM_COPYDATA 把「模式 + 路径」转交给主窗口后直接退出,
+// 这样连续右键多个文件也只会有一个窗口。
+
+const launchMagic = "LTC1"
+
+func primaryHwndFile() string {
+	dir := os.Getenv("LOCALAPPDATA")
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	dir = filepath.Join(dir, "LanTianFileCipher")
+	_ = os.MkdirAll(dir, 0o755)
+	return filepath.Join(dir, "primary.hwnd")
+}
+
+func hwndString(h uintptr) string {
+	return strconv.FormatUint(uint64(h), 10)
+}
+
+// writePrimaryHwnd 记录主窗口句柄, 供后续右键请求转发
+func (a *app) writePrimaryHwnd() {
+	if a.hwnd == 0 {
+		return
+	}
+	_ = os.WriteFile(primaryHwndFile(), []byte(hwndString(uintptr(a.hwnd))), 0o644)
+}
+
+// removePrimaryHwndFile 退出时清掉自己写的句柄文件(不误删新实例的)
+func (a *app) removePrimaryHwndFile() {
+	f := primaryHwndFile()
+	if b, err := os.ReadFile(f); err == nil && strings.TrimSpace(string(b)) == hwndString(uintptr(a.hwnd)) {
+		_ = os.Remove(f)
+	}
+}
+
+// parseLaunchPayload 解析 "LTC1|e或d或a|路径"
+func parseLaunchPayload(s string) (int, string, bool) {
+	parts := strings.SplitN(s, "|", 3)
+	if len(parts) != 3 || parts[0] != launchMagic || parts[2] == "" {
+		return modeAuto, "", false
+	}
+	switch parts[1] {
+	case "e":
+		return modeEnc, parts[2], true
+	case "d":
+		return modeDec, parts[2], true
+	}
+	return modeAuto, parts[2], true
+}
+
+// tryForwardToRunning 把右键菜单请求转交给已打开的主窗口; 成功返回 true
+func tryForwardToRunning(mode int, paths []string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	b, err := os.ReadFile(primaryHwndFile())
+	if err != nil {
+		return false
+	}
+	hv, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil || hv == 0 {
+		return false
+	}
+	flag := "a"
+	if mode == modeEnc {
+		flag = "e"
+	} else if mode == modeDec {
+		flag = "d"
+	}
+	for _, p := range paths {
+		payload := []byte(launchMagic + "|" + flag + "|" + p)
+		cds := win.COPYDATASTRUCT{
+			CbData: uint32(len(payload)),
+			LpData: uintptr(unsafe.Pointer(&payload[0])),
+		}
+		var res uintptr
+		r, _, _ := procSendMessageTimeoutW.Call(uintptr(hv), uintptr(co.WM_COPYDATA), 0,
+			uintptr(unsafe.Pointer(&cds)), 0x0002 /* SMTO_ABORTIFHUNG */, 1500, uintptr(unsafe.Pointer(&res)))
+		runtime.KeepAlive(payload)
+		if r == 0 || res == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// bringToFront 把主窗口恢复并提到最前 (右键菜单转发来请求时)
+func (a *app) bringToFront() {
+	if a.hwnd == 0 {
+		return
+	}
+	_, _, _ = procShowWindow.Call(uintptr(a.hwnd), 9) // SW_RESTORE = 9
+	_, _, _ = procSetForegroundWindow.Call(uintptr(a.hwnd))
+	a.invalidate()
+}
+
+// applyLaunch 把一次启动请求并入列表, 并设置预选模式
+func (a *app) applyLaunch(mode int, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	a.ingestEx(paths, "添加", true)
+	if mode == modeEnc || mode == modeDec {
+		a.forcedMode = mode
+	}
+	a.bringToFront()
+}
+
+// ---------- 资源管理器右键菜单 (仅写入当前用户 HKCU, 无需管理员) ----------
+
+const ctxMenuKey = "LanTianFileCipher"
+
+type ctxMenuItem struct {
+	key   string
+	label string
+	flag  string
+}
+
+var procRegDeleteTreeW = syscall.NewLazyDLL("advapi32.dll").NewProc("RegDeleteTreeW")
+
+// regDeleteTreeHKCU 递归删除 HKCU 下的某键(含所有子键); 键不存在不算错
+func regDeleteTreeHKCU(path string) error {
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	r, _, _ := procRegDeleteTreeW.Call(uintptr(registry.CURRENT_USER), uintptr(unsafe.Pointer(p)))
+	if r == 0 || syscall.Errno(r) == syscall.ERROR_FILE_NOT_FOUND {
+		return nil
+	}
+	return syscall.Errno(r)
+}
+
+// registerCtxMenu 在 HKCU\Software\Classes\<base>\shell 下注册「蓝天文件加密解密」子菜单
+// base: "*" 表示所有文件; "Directory" 表示文件夹
+func registerCtxMenu(base, exe string, withDecrypt bool) error {
+	root := `Software\Classes\` + base + `\shell\` + ctxMenuKey
+	_ = regDeleteTreeHKCU(root) // 先清掉旧的, 保证路径最新
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, root, registry.WRITE)
+	if err != nil {
+		return err
+	}
+	_ = k.SetStringValue("MUIVerb", AppName)
+	_ = k.SetStringValue("Icon", exe+",0")
+	_ = k.SetStringValue("SubCommands", "")
+	k.Close()
+
+	items := []ctxMenuItem{{"01encrypt", "加密", "--encrypt"}}
+	if withDecrypt {
+		items = append(items, ctxMenuItem{"02decrypt", "解密", "--decrypt"})
+	}
+	for _, it := range items {
+		sk, _, err := registry.CreateKey(registry.CURRENT_USER, root+`\shell\`+it.key, registry.WRITE)
+		if err != nil {
+			return err
+		}
+		_ = sk.SetStringValue("MUIVerb", it.label)
+		_ = sk.SetStringValue("Icon", exe+",0")
+		sk.Close()
+		ck, _, err := registry.CreateKey(registry.CURRENT_USER, root+`\shell\`+it.key+`\command`, registry.WRITE)
+		if err != nil {
+			return err
+		}
+		_ = ck.SetStringValue("", fmt.Sprintf(`"%s" %s "%%1"`, exe, it.flag))
+		ck.Close()
+	}
+	return nil
+}
+
+func installContextMenu() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if p, e := filepath.EvalSymlinks(exe); e == nil {
+		exe = p
+	}
+	if abs, e := filepath.Abs(exe); e == nil {
+		exe = abs
+	}
+	if err := registerCtxMenu(`*`, exe, true); err != nil {
+		return err
+	}
+	return registerCtxMenu(`Directory`, exe, false) // 文件夹只提供「加密」
+}
+
+func uninstallContextMenu() error {
+	var firstErr error
+	for _, base := range []string{`*`, `Directory`} {
+		root := `Software\Classes\` + base + `\shell\` + ctxMenuKey
+		if err := regDeleteTreeHKCU(root); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// handleMenuCommand 处理 --install-menu / --uninstall-menu
+func handleMenuCommand(cmd string) error {
+	quiet := os.Getenv("FILECIPHER_NOMSG") != ""
+	var err error
+	var okMsg string
+	if cmd == "--install-menu" {
+		err = installContextMenu()
+		okMsg = "已添加到右键菜单。\n\n在资源管理器里右键文件或文件夹，选择「" + AppName + "」→「加密 / 解密」即可。\n（Windows 11 需先点「显示更多选项」）"
+	} else {
+		err = uninstallContextMenu()
+		okMsg = "已从右键菜单移除。"
+	}
+	if quiet {
+		return err
+	}
+	if err != nil {
+		_, _ = win.HWND(0).MessageBox("操作失败："+err.Error(), AppName, co.MB_OK|co.MB_ICONERROR)
+		return err
+	}
+	_, _ = win.HWND(0).MessageBox(okMsg, AppName, co.MB_OK|co.MB_ICONINFORMATION)
+	return nil
 }

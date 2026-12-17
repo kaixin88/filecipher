@@ -6,17 +6,22 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 func usage() {
 	fmt.Println(VERSION_INFO)
 	fmt.Println("用法:")
-	fmt.Println("  FileCipher.exe                        # 启动图形界面(双击即用)")
-	fmt.Println("  FileCipher.exe -g | --gui             # 强制图形界面")
-	fmt.Println("  FileCipher.exe -i | --interactive     # 命令行交互模式")
-	fmt.Println("  FileCipher.exe encrypt <文件> [-o 输出] [-p 密码] [-f]   # 加密")
-	fmt.Println("  FileCipher.exe decrypt <文件> [-o 输出] [-p 密码] [-f]   # 解密")
+	fmt.Println("  蓝天文件加密解密.exe                        # 启动图形界面(双击即用)")
+	fmt.Println("  蓝天文件加密解密.exe -g | --gui             # 强制图形界面")
+	fmt.Println("  蓝天文件加密解密.exe -i | --interactive     # 命令行交互模式")
+	fmt.Println("  蓝天文件加密解密.exe encrypt <文件或文件夹> [-o 输出] [-p 密码] [-f]   # 加密")
+	fmt.Println("  蓝天文件加密解密.exe decrypt <文件> [-o 输出] [-p 密码] [-f]           # 解密")
+	fmt.Println("  蓝天文件加密解密.exe --encrypt <路径>       # 打开界面并预选「加密」(右键菜单调用)")
+	fmt.Println("  蓝天文件加密解密.exe --decrypt <路径>       # 打开界面并预选「解密」(右键菜单调用)")
+	fmt.Println("  蓝天文件加密解密.exe --install-menu         # 添加资源管理器右键菜单 (Windows, 仅当前用户)")
+	fmt.Println("  蓝天文件加密解密.exe --uninstall-menu       # 移除资源管理器右键菜单 (Windows)")
 }
 
 func readPassword(confirm bool) (string, error) {
@@ -62,7 +67,7 @@ func interactive() error {
 		}
 		isEnc := choice == "1"
 
-		fmt.Print("输入文件路径 (可直接拖拽文件到本窗口): ")
+		fmt.Print("输入文件或文件夹路径 (可直接拖拽到本窗口): ")
 		src, _ := reader.ReadString('\n')
 		src = strings.Trim(strings.TrimSpace(src), `"`)
 		if _, err := os.Stat(src); err != nil {
@@ -71,7 +76,7 @@ func interactive() error {
 		}
 
 		def := defaultOutpath(src, isEnc, "")
-		fmt.Printf("输出文件 [回车默认 %s]: ", def)
+		fmt.Printf("输出路径 [回车默认 %s]: ", def)
 		dst, _ := reader.ReadString('\n')
 		dst = strings.Trim(strings.TrimSpace(dst), `"`)
 		if dst == "" {
@@ -86,9 +91,9 @@ func interactive() error {
 
 		var perr error
 		if isEnc {
-			perr = encryptFile(src, dst, pw, nil)
+			perr = encryptPath(src, dst, pw, nil)
 		} else {
-			perr = decryptFile(src, dst, pw, nil)
+			perr = decryptPath(src, dst, pw, nil)
 		}
 		if perr != nil {
 			fmt.Printf("[错误] %v\n", perr)
@@ -159,14 +164,33 @@ func cliMode(argv []string) error {
 	}
 	if !force {
 		if _, err := os.Stat(dst); err == nil {
-			return fmt.Errorf("输出文件已存在: %s (加 -f 可覆盖)", dst)
+			return fmt.Errorf("输出已存在: %s (加 -f 可覆盖)", dst)
 		}
 	}
 
 	if isEnc {
-		return encryptFile(src, dst, password, nil)
+		return encryptPath(src, dst, password, nil)
 	}
-	return decryptFile(src, dst, password, nil)
+	return decryptPath(src, dst, password, nil)
+}
+
+// cleanLaunchArgs 过滤掉不存在的路径, 统一为绝对路径
+func cleanLaunchArgs(args []string) []string {
+	var out []string
+	for _, a := range args {
+		a = strings.Trim(strings.TrimSpace(a), `"`)
+		if a == "" {
+			continue
+		}
+		if _, err := os.Stat(a); err != nil {
+			continue
+		}
+		if abs, err := filepath.Abs(a); err == nil {
+			a = abs
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 func main() {
@@ -185,6 +209,26 @@ func main() {
 		}
 	case "help", "-h", "--help":
 		usage()
+	case "--install-menu", "--uninstall-menu":
+		if err := handleMenuCommand(argv[0]); err != nil {
+			fmt.Printf("[错误] %v\n", err)
+			os.Exit(1)
+		}
+	case "--encrypt", "--decrypt":
+		mode := modeEnc
+		if argv[0] == "--decrypt" {
+			mode = modeDec
+		}
+		paths := cleanLaunchArgs(argv[1:])
+		if len(paths) == 0 {
+			return
+		}
+		if tryForwardToRunning(mode, paths) {
+			return // 已有窗口在运行: 已转交给它, 本进程直接退出
+		}
+		gLaunchMode = mode
+		gLaunchPaths = paths
+		runGUI()
 	case "encrypt", "e", "decrypt", "d":
 		if err := cliMode(argv); err != nil {
 			fmt.Printf("[错误] %v\n", err)
